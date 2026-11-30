@@ -33,6 +33,7 @@ testada no mesmo portão num runner ARM ([receita do servidor ARM](recipes/servi
 | ImageMagick + Ghostscript | Debian | `ENABLE_PDF_TOOLS=1` no release |
 | x11vnc + noVNC | Debian / GitHub | `ENABLE_VNC=1`, `ENABLE_NOVNC=1` no release |
 | FFmpeg (gravação de tela) | — | **não incluso** na imagem publicada (`ENABLE_FFMPEG=0`) |
+| xdotool, wmctrl, xclip, scrot, xmessage | Debian | automação de janelas no Xvfb; `pyautogui.screenshot()`/`locateOnScreen()` (clique por imagem) funcionam (`scrot` + `XDG_SESSION_TYPE=x11`) |
 
 As versões exatas da imagem atual estão registradas em
 [`docs/baseline/`](docs/baseline/) (gerado por `scripts/image-snapshot.sh`).
@@ -102,6 +103,10 @@ senha, monte um arquivo e aponte `VNC_PASSWORD_FILE` para ele (ou use `VNC_PASSW
 visível no `docker inspect`). O noVNC pede a mesma senha na tela. Só os 8 primeiros caracteres
 contam, por limitação do protocolo VNC. `VNC_VIEW_ONLY=1` deixa só assistir, sem clicar nem digitar,
 para acompanhar uma execução sem atrapalhar.
+
+O VNC mostra o display do worker (`:99`). `SB(uc=True)` headful sem `headed=True` abre um Xvfb próprio e o
+browser não aparece no VNC: use `SB(uc=True, headed=True)` ou `Driver(uc=True)` quando quiser acompanhar ou
+[pedir ajuda humana](#ajuda-humana-pelo-novnc-handoff_url).
 
 ```bash
   -e USE_VNC=1 -e USE_NOVNC=1 -e VNC_VIEW_ONLY=1 \
@@ -340,6 +345,11 @@ certo, as telas são apagadas.
 - **Requisitos:** `USE_XVFB=1`.
 - **Custo:** cerca de 0,1 s de CPU por tela.
 - **Com `LOG_POST_URL`:** as telas vão anexadas.
+- **Outros displays:** `SB(uc=True)` headful sem `headed=True` não usa o Xvfb do worker: o SeleniumBase abre um
+  próprio (ex.: `:1003`, 1440x1056) e o browser fica lá. As telas pegam também esses displays
+  (`tela-<data>-d1003.jpg`). O VNC/noVNC continua mostrando só o display do worker: para ver o browser por lá,
+  use `SB(uc=True, headed=True)` ou `Driver(uc=True)` (tela de `SCREEN_WIDTH`x`SCREEN_HEIGHT`; o tamanho da tela
+  muda o fingerprint).
 
 ### Sinal de vida (`PING_URL`)
 
@@ -357,6 +367,39 @@ Para outros serviços, a URL vira um modelo quando contém `{evento}` (`start`/`
 `PING_URL=https://kuma.exemplo.com/api/push/<token>?status={status}&msg={evento}`.
 
 Também aceita `PING_URL_FILE`. Falha no ping só gera aviso, e a URL não aparece no log.
+
+### Ajuda humana pelo noVNC (`HANDOFF_URL`)
+
+Para o que a automação não resolve sozinha (2FA, captcha difícil): o script pede ajuda, alguém resolve pelo
+noVNC e o script continua.
+
+```python
+from handoff import pedir_ajuda, exigir_ajuda   # /app/handoff.py
+
+ok = pedir_ajuda("2FA do gov.br", concluido=lambda: "painel" in driver.current_url)
+exigir_ajuda("captcha do e-SAJ")   # sem ajuda no prazo: sys.exit(HANDOFF_EXIT_CODE)
+```
+
+1. POST JSON em `HANDOFF_URL` (evento `ajuda_pedida`) com motivo, container, `WORKER_ID`, prazo e o link do
+   noVNC (`HANDOFF_VNC_URL`). O campo `text` já serve para Slack, Google Chat, Mattermost e Rocket.Chat; n8n e
+   Make recebem o JSON inteiro.
+2. Uma janela com "Concluí" e "Não consigo" aparece no display do VNC.
+3. O script espera até: `concluido()` dar verdadeiro, alguém clicar em "Concluí", alguém criar o arquivo
+   (`docker exec <worker> touch /app/tmp/ajuda-concluida`), "Não consigo" ou o prazo (`HANDOFF_TIMEOUT`, 600 s).
+4. Outro POST com o desfecho: `ajuda_concluida`, `ajuda_recusada` ou `ajuda_expirada`.
+
+`pedir_ajuda` devolve `True`/`False`; `exigir_ajuda` sai com `HANDOFF_EXIT_CODE` (69) sem ajuda. Pela linha de
+comando: `python /app/handoff.py "2FA do gov.br" --prazo 600` (exit 0 ou o código).
+
+- **Desligado** sem `HANDOFF_URL`/`HANDOFF_URL_FILE`: `pedir_ajuda` devolve `False` na hora.
+- **Requisitos:** `USE_XVFB=1` + `USE_NOVNC=1` (ou `USE_VNC=1`), e o browser no display do VNC:
+  `Driver(uc=True)` ou `SB(uc=True, headed=True)`. Se o browser estiver em outro display, fica um aviso no log.
+- **Acesso ao noVNC:** com senha ou atrás de proxy com autenticação ([VNC_CADDY_PROXY](docs/VNC_CADDY_PROXY.md));
+  sem `VNC_VIEW_ONLY=1`, senão ninguém consegue digitar.
+- **Com `WORKER_STATUS=1`:** fase `aguardando_ajuda` durante a espera.
+- **URL e relay:** como no ping (só esquema e host no log; com relay, nada sai direto). O motivo vai no aviso e
+  no log: não coloque senha nem dados do processo nele.
+- **Loop:** o `WORKER_TIMEOUT` continua valendo; deixe folga para o prazo da ajuda.
 
 ### Loop sem trabalho (`WORKER_IDLE_EXIT_CODE`)
 
@@ -416,6 +459,9 @@ antigo (aceitar o fallback via `requests`).
 | `LOG_POST_LINES` / `LOG_POST_FULL` / `LOG_POST_TIMEOUT` | `100` / `0` / `8` | Linhas no corpo / `1` anexa o log inteiro (`worker.txt`) / tempo máximo do envio (s) |
 | `PING_URL` / `PING_URL_FILE` | — (desligado) | Ping antes (`/start`) e depois (`/<exit code>`) de cada execução (healthchecks.io, Uptime Kuma...) |
 | `SCREENSHOT_ON_FAIL` / `SCREENSHOT_INTERVAL` / `SCREENSHOT_KEEP` | `0` / `10` / `20` | `1` guarda telas do Xvfb quando o script falha em `/app/logs/falhas/` / intervalo (s) / falhas mantidas |
+| `HANDOFF_URL` / `HANDOFF_URL_FILE` | — (desligado) | Ajuda humana pelo noVNC: aviso (POST JSON) quando o script chama `pedir_ajuda()` e com o desfecho |
+| `HANDOFF_VNC_URL` / `HANDOFF_TIMEOUT` / `HANDOFF_EXIT_CODE` | — / `600` / `69` | Link do noVNC no aviso / prazo (s) / exit code do `exigir_ajuda()` sem ajuda |
+| `HANDOFF_DISPLAY` / `HANDOFF_DONE_FILE` | display da partida / `/app/tmp/ajuda-concluida` | Onde aparece a janela "Concluí" / arquivo que conclui o pedido (`docker exec ... touch`) |
 | `WORKER_CLEANUP` | `1` | Loop: depois de cada iteração fecha Chrome/Firefox/drivers que o script deixou abertos e apaga os perfis temporários deles; `0` mantém |
 | `PREFLIGHT_ON_START` / `PREFLIGHT_ARGS` | `0` / — | `1` roda o `preflight.py` ao subir e para o container (exit 1) se falhar; `PREFLIGHT_ARGS` passa opções a ele |
 | `RESOURCE_SUMMARY` | `1` | Resumo de CPU/memória (média, p95, pico) ao fim de cada execução; `0` desliga |
@@ -489,6 +535,8 @@ image/
     pjeoffice_check.py   #   o PJeOffice assina? (botão "Testar" da página local dele)
     resource_usage.py    #   CPU/memória de cada execução (média, p95, pico) e relatório
     image_info.py        #   qual imagem é esta (revisão, arquitetura, browsers)
+    worker_events.py     #   status.json, ping, telas da falha e log no fim do container
+    handoff.py           #   ajuda humana pelo noVNC (2FA, captcha): aviso, botão "Concluí", prazo
     a1cert.py ...        #   certificado A1 (a1_check.py) e relay de saída (egress_*.py)
     script_downloader.py #   download de SCRIPT_URL e HELPER_URLS
     task_server.py       #   modo standby (HTTP)

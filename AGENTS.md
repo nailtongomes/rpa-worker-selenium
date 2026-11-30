@@ -18,13 +18,14 @@ Usuários da imagem dependem do que está abaixo. Não mude nada disso sem pedid
   `/opt/firefox`, `/opt/pjeoffice`, `/opt/venv`, `/opt/novnc`,
   `/root/.mozilla/firefox/selenium.default-release`, `/etc/opt/chrome*/policies/managed`,
   `/app/a1cert.py` (API usada pelos scripts), `/app/a1_check.py`, `/app/egress_proxy.py`, `/app/egress_check.py`,
-  `/app/preflight.py`, `/app/pjeoffice_check.py`, `/app/resource_usage.py`, `/app/image_info.py`, `/app/worker_events.py`,
+  `/app/preflight.py`, `/app/pjeoffice_check.py`, `/app/resource_usage.py`, `/app/image_info.py`, `/app/worker_events.py`, `/app/handoff.py`,
   `/app/browser_stability.py` (+ `/app/image_info.json`, gravado no build), `/opt/icp-brasil/` (`raizes.pem`, `acs.pem`),
   `/etc/opt/chrome*/policies/managed/popups.json` e os drivers do SeleniumBase (`seleniumbase/drivers/chromedriver`,
   `uc_driver`, `cft_drivers/{chromedriver,uc_driver,chrome-linux64 -> /opt/chrome}`).
 - Variáveis de ambiente e seus defaults (`USE_*`, `WORKER_*`, `SCRIPT_URL`, `HELPER_URLS`,
   `CHROME_PROFILE_URL`, `TASK_*`, `SCREEN_*`, `PJEOFFICE_*`, `A1_PFX_*`, `EGRESS_*`, `RESOURCE_*`, `PREFLIGHT_*`,
-  `VNC_*`, `LOG_MAX_MB`, `SCRIPT_SHA256`, `LOG_POST_*`, `PING_URL*`, `SCREENSHOT_*`).
+  `VNC_*`, `LOG_MAX_MB`, `SCRIPT_SHA256`, `LOG_POST_*`, `PING_URL*`, `SCREENSHOT_*`, `HANDOFF_*`,
+  `XDG_SESSION_TYPE=x11`).
   Sem `EGRESS_PROXY_URL` o container sai direto, como sempre (recurso opcional, só alguns clientes). Os defaults do entrypoint
   estão travados em `tests/unit/test_entrypoint.py`.
 - Build-args usados pelo release: `BUILD_PJEOFFICE=1`, `ENABLE_PDF_TOOLS=1`,
@@ -48,6 +49,7 @@ Para conferir se uma mudança alterou o contrato, compare snapshots
 | `image/app/preflight.py` | "o worker está pronto?": browsers + `a1_check` + `egress_check` num JSON |
 | `image/app/resource_usage.py` | CPU/memória de cada execução pelo cgroup (média, p95, pico, sugestão de reserva) e por grupo de processos pelo `/proc` (Chrome, PJeOffice, Xvfb, script...); o entrypoint e o standby rodam o script através dele (`RESOURCE_SUMMARY=1`); `report` junta `/app/logs/resources.jsonl` |
 | `image/app/worker_events.py` | o que aconteceu, para quem acompanha de fora (tudo opcional): `status.json` (`WORKER_STATUS=1`), ping por execução (`PING_URL`), telas da falha (`SCREENSHOT_ON_FAIL=1`) e POST do log no fim do container (`LOG_POST_URL`) |
+| `image/app/handoff.py` | ajuda humana pelo noVNC (desligada sem `HANDOFF_URL`): `pedir_ajuda()`/`exigir_ajuda()` avisam por POST, mostram "Concluí"/"Não consigo" (xmessage) no display do VNC e esperam o script, o botão, o arquivo `/app/tmp/ajuda-concluida` ou o prazo |
 | `image/app/browser_stability.py` | o browser aguenta? sessão longa, sessões recriadas, falhas controladas (lenta, travada, cortada, 500/503), regressão do UC (`uc_especial`) e os modos Selenium/SeleniumBase/UC/UC+cft; classifica cada falha (`CHROMEDRIVER_EXITED`, `SESSION_LOST`...) e guarda o diagnóstico (log `--verbose` do ChromeDriver, PIDs, cgroup/OOM, shm, zombies); roda no portão e no servidor ([docs/CHROMEDRIVER_STABILITY.md](docs/CHROMEDRIVER_STABILITY.md)) |
 | `image/app/image_info.py` | qual imagem é esta: grava `/app/image_info.json` no build (`IMAGE_REVISION`), primeira linha do log e `"imagem"` no preflight |
 | `image/app/pjeoffice_check.py` | o PJeOffice assina? Chrome clica em "Testar" na página local dele (127.0.0.1:8800), xdotool responde a senha; usado pelo `a1_check` com `USE_PJEOFFICE=1` |
@@ -172,6 +174,17 @@ Sem `LOG_POST_URL`, o caminho é o de sempre (primeiro plano). O comando direto 
 nada. Ping e POST nunca saem direto quando há relay configurado e ainda não ligado, e as URLs deles aparecem
 no log só como esquema e host (o segredo costuma estar no caminho).
 
+**Displays:** o worker usa o `:99` (`DISPLAY`), que o VNC mostra. `SB(uc=True)` headful sem `headed=True` abre um
+Xvfb próprio (`:1003`, 1440x1056) e põe o browser lá; `Driver(uc=True)` e `SB(..., headed=True)` usam o `:99`. Não
+"conserte" isso na imagem sem medir o fingerprint (o tamanho da tela muda). As telas da falha pegam todos os Xvfb
+vivos (`worker_events.extra_displays`, pelos sockets em `/tmp/.X11-unix`); o `handoff.py` mostra a janela no display
+com que o container começou (`/proc/1/environ`) e avisa se o browser do script está em outro. `pyautogui.screenshot()`
+depende do `scrot` e de `XDG_SESSION_TYPE=x11` (o pyscreeze só usa o scrot quando vê X11).
+
+**Ajuda humana (`handoff.py`):** desligada sem `HANDOFF_URL`; nunca levanta exceção por falha de aviso ou de janela e
+só sai do script em `exigir_ajuda()`. Mesmas regras do ping: URL fora do log, nada direto com relay configurado e
+ainda não ligado. Exit code padrão 69 (não 75, que é o "sem trabalho" usual, nem 124/137 do timeout).
+
 **PJeOffice:** o launcher original (`/opt/pjeoffice/pjeoffice-pro.sh`) nunca é alterado. `PJEOFFICE_JAVA_XMX`
 roda uma cópia ao lado dele (`.pjeoffice-xmx.sh`, que acha o jar pelo próprio diretório) com só o `-Xmx`
 trocado. O `JAVA_TOOL_OPTIONS` não serve para isso: a opção da linha de comando vence.
@@ -295,5 +308,8 @@ noVNC → VNC) devem checar a dependência e pular com aviso, não falhar.
   fontes e fingerprint dos browsers (comparados antes/depois em 10 modos); fontes travadas no portão; NSS do Chrome
   (`/root/.pki/nssdb`, vazio) sempre presente; Dockerfile anterior em `legacy/`. SeleniumBase 4.59.2 (corrige o UC
   sem a policy; Client Hints coerentes com o user agent no CDP headless) num PR à parte, com o fingerprint medido.
+- [x] **Displays e ajuda humana:** telas da falha também do Xvfb que o `SB(uc=True)` headful abre por conta própria;
+  `pyautogui.screenshot()`/`locateOnScreen()` funcionando (`scrot` + `XDG_SESSION_TYPE=x11`, fontes e fingerprint
+  iguais); ajuda humana pelo noVNC (`handoff.py`, `HANDOFF_URL`).
 - [ ] **Fase 3:** alinhar `requirements.txt` com o que de fato roda (`cryptography`, `psutil`,
   `oscrypto`); revisar `set -e` x falha no download do profile.

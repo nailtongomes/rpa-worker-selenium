@@ -59,6 +59,7 @@ def _requires(feature: str):
         ("/app/resource_usage.py", True),
         ("/app/image_info.py", True),
         ("/app/worker_events.py", True),
+        ("/app/handoff.py", True),
         ("/app/browser_stability.py", True),
         ("/app/image_info.json", False),
         ("/app/requirements.txt", False),
@@ -213,7 +214,7 @@ def test_resource_usage_reads_the_container_cgroup():
 
 @pytest.mark.parametrize(
     "tool",
-    ["Xvfb", "openbox", "xdotool", "wmctrl", "xclip", "xdpyinfo", "certutil", "pk12util", "openssl", "keytool",
+    ["Xvfb", "openbox", "xdotool", "wmctrl", "xclip", "scrot", "xmessage", "xdpyinfo", "certutil", "pk12util", "openssl", "keytool",
      "unzip", "curl"],
 )
 def test_system_tools(tool):
@@ -334,6 +335,7 @@ def test_python_is_venv():
         ("SCREEN_WIDTH", "1600"),
         ("SCREEN_HEIGHT", "900"),
         ("MOZ_ALLOW_ROOT", "1"),
+        ("XDG_SESSION_TYPE", "x11"),
         ("VNC_PORT", "5900"),
         ("NOVNC_PORT", "6080"),
     ],
