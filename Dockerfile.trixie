@@ -66,11 +66,15 @@ RUN case "${TARGETARCH:-amd64}" in \
     && tar -zxf geckodriver.tar.gz
 
 # ---------- STAGE 2: runtime
-FROM debian:trixie
+# Same 78 packages and files as debian:trixie, minus docs, man pages, info and
+# translations (~70 MB). Previous full-base version: legacy/Dockerfile.trixie-base-completa.
+FROM debian:trixie-slim
 
 # Slim: packages installed from here on skip man pages, docs (copyright kept) and
-# translations other than pt/pt_BR/en. Must come before the first apt-get.
-RUN printf '%s\n' \
+# translations other than pt/pt_BR/en. Must come before the first apt-get. The slim
+# base's own rule file (dpkg.cfg.d/docker, drops every translation) is removed so
+# packages install exactly as they did on the full base.
+RUN rm -f /etc/dpkg/dpkg.cfg.d/docker && printf '%s\n' \
         'path-exclude=/usr/share/doc/*' \
         'path-include=/usr/share/doc/*/copyright' \
         'path-exclude=/usr/share/man/*' \
@@ -82,6 +86,11 @@ RUN printf '%s\n' \
         'path-include=/usr/share/locale/en/*' \
         'path-include=/usr/share/locale/en_US/*' \
         > /etc/dpkg/dpkg.cfg.d/90-rpa-worker-slim
+
+# pt/pt_BR messages of the base packages (bash, coreutils, apt, tar, PAM...; LANG is
+# pt_BR), which the slim base strips: same files as the full base of this release.
+COPY --from=debian:trixie /usr/share/locale/pt/ /usr/share/locale/pt/
+COPY --from=debian:trixie /usr/share/locale/pt_BR/ /usr/share/locale/pt_BR/
 
 # Timezone + locale Brasil
 RUN apt-get update && \
@@ -468,7 +477,7 @@ fi
 # ============================================================================
 COPY requirements.txt .
 ARG SELENIUMBASE_REFRESH=""
-ARG SELENIUMBASE_VERSION=4.59.0
+ARG SELENIUMBASE_VERSION=4.59.2
 RUN --mount=type=cache,target=/root/.cache/pip \
     apt-get update \
  && apt-get install -y --no-install-recommends build-essential python3-dev \

@@ -53,7 +53,7 @@ Para conferir se uma mudança alterou o contrato, compare snapshots
 | `image/app/pjeoffice_check.py` | o PJeOffice assina? Chrome clica em "Testar" na página local dele (127.0.0.1:8800), xdotool responde a senha; usado pelo `a1_check` com `USE_PJEOFFICE=1` |
 | `image/icp-brasil/` | raízes (fingerprint fixado) + ACs oficiais da ICP-Brasil (ITI) → `/opt/icp-brasil`; só para validar cadeia do A1, fora do trust store |
 | `image/patch_chromedriver.py` | usado só no build (montado com `--mount=type=bind` na camada que copia o ChromeDriver; nunca entra na imagem) |
-| `legacy/Dockerfile.trixie` | Dockerfile anterior à imagem enxuta (3,8 GB), só referência: nenhum workflow o usa |
+| `legacy/` | Dockerfiles anteriores, só referência (nenhum workflow os usa): `Dockerfile.trixie` (antes da imagem enxuta, 3,8 GB) e `Dockerfile.trixie-base-completa` (runtime em `debian:trixie` em vez da slim) |
 | `.dockerignore` | **allowlist**: só `requirements.txt` e `image/` entram no contexto |
 | `tests/unit/` | testes rápidos no host (sem Docker) — rodam com `pytest` |
 | `tests/image/` | testes que rodam dentro da imagem (contrato, serviços, browsers, integração) + `fixtures/` |
@@ -108,6 +108,15 @@ Manuais, documentação e traduções que não são pt/en já ficam de fora (`/e
 de cada arquivo tocado (um `chown -R /opt/venv` separado custava ~670 MB). Mexa nos arquivos na mesma camada
 que os cria; `tests/unit/test_dockerfile.py` trava isso para a venv e o ChromeDriver. Para ver o peso de cada
 camada: `docker history --format '{{.Size}}\t{{.CreatedBy}}' <imagem>`.
+
+**Fingerprint (fontes, locale, browser):** sites de tribunal comparam o que o browser mostra (fontes por canvas e
+largura de texto, user agent, idioma, fuso). As fontes da imagem publicada estão travadas no portão
+(`tests/image/fixtures/fontes.txt` + `FONT_MATCH` em `tests/image/test_contract.py`): adicionar ou remover pacote de
+fonte, ou um pacote que puxe fonte (ex.: Ghostscript traz a Nimbus Sans, que responde por Helvetica), reprova o CI
+até a fixture ser atualizada de propósito. A base do runtime é `debian:trixie-slim` (mesmos pacotes da
+`debian:trixie`, sem docs/man): o primeiro `RUN` apaga a regra `dpkg.cfg.d/docker` da slim (ela descartaria as
+traduções pt/pt_BR dos pacotes instalados depois) e as mensagens pt/pt_BR da própria base vêm da `debian:trixie`
+por `COPY --from`. Não troque a base (Ubuntu, Alpine...) sem comparar o fingerprint antes e depois.
 
 **Mexer no certificado A1:** a API pública é `image/app/a1cert.py` (scripts de produção importam).
 Mantenha as assinaturas das funções e a regra de nunca expor a senha (log, argv, repr). Qualquer
@@ -282,5 +291,8 @@ noVNC → VNC) devem checar a dependência e pular com aviso, não falhar.
 - [x] **Observabilidade e eficiência:** POST do log no fim do container (`LOG_POST_URL`, últimas linhas +
   `worker.txt` opcional), telas do Xvfb na falha (`SCREENSHOT_ON_FAIL`), ping por execução (`PING_URL`), espera
   crescente no loop sem trabalho (`WORKER_IDLE_EXIT_CODE`) e `/app/logs/status.json` (`WORKER_STATUS`); tudo opt-in.
+- [x] **Base slim:** runtime em `debian:trixie-slim` (~70 MB a menos) com os mesmos pacotes, traduções pt/pt_BR,
+  fontes e fingerprint dos browsers (comparados antes/depois em 10 modos); fontes travadas no portão; SeleniumBase
+  4.59.2 (traz de volta `--disable-popup-blocking` no UC, a correção que pedimos); Dockerfile anterior em `legacy/`.
 - [ ] **Fase 3:** alinhar `requirements.txt` com o que de fato roda (`cryptography`, `psutil`,
   `oscrypto`); revisar `set -e` x falha no download do profile.

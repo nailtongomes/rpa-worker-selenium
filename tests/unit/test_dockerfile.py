@@ -179,8 +179,10 @@ def test_chromedriver_is_copied_and_patched_in_one_layer(dockerfile_text):
 
 
 def test_slim_dpkg_config_comes_before_any_package(dockerfile_text):
-    runtime = dockerfile_text[dockerfile_text.index("FROM debian:trixie\n"):]
+    runtime = dockerfile_text[dockerfile_text.index("FROM debian:trixie-slim\n"):]
     assert runtime.index("path-exclude=/usr/share/doc/*") < runtime.index("RUN apt-get")
+    # a regra da base slim (dpkg.cfg.d/docker) tiraria as traduções pt/pt_BR de tudo que vem depois
+    assert runtime.index("rm -f /etc/dpkg/dpkg.cfg.d/docker") < runtime.index("RUN apt-get")
     for kept in ("/usr/share/doc/*/copyright", "/usr/share/locale/pt_BR/*", "/usr/share/locale/locale.alias"):
         assert f"path-include={kept}" in runtime
 
@@ -198,3 +200,14 @@ def test_legacy_dockerfile_is_kept():
     """A versão anterior (3,8 GB) fica como referência/rollback; o release só usa o Dockerfile.trixie."""
     legacy = (REPO_ROOT / "legacy" / "Dockerfile.trixie").read_text()
     assert "openjdk-21-jre-headless" in legacy and "RUN chown -R rpauser:rpauser /opt/venv" in legacy
+
+
+def test_runtime_uses_the_slim_base_with_the_base_translations(dockerfile_text):
+    """Mesmos pacotes e arquivos da debian:trixie, sem docs/man; as mensagens pt/pt_BR da base (LANG=pt_BR)
+    voltam da base completa. A versão com a base completa fica em legacy/ como referência/rollback."""
+    froms = re.findall(r"^FROM (\S+)", dockerfile_text, re.MULTILINE)
+    assert froms == ["debian:trixie-slim", "debian:trixie-slim"]
+    for lang in ("pt", "pt_BR"):
+        assert f"COPY --from=debian:trixie /usr/share/locale/{lang}/ /usr/share/locale/{lang}/" in dockerfile_text
+    previous = (REPO_ROOT / "legacy" / "Dockerfile.trixie-base-completa").read_text()
+    assert re.findall(r"^FROM (\S+)", previous, re.MULTILINE) == ["debian:trixie-slim", "debian:trixie"]
