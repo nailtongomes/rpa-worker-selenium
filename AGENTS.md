@@ -292,7 +292,8 @@ noVNC → VNC) devem checar a dependência e pular com aviso, não falhar.
   `worker.txt` opcional), telas do Xvfb na falha (`SCREENSHOT_ON_FAIL`), ping por execução (`PING_URL`), espera
   crescente no loop sem trabalho (`WORKER_IDLE_EXIT_CODE`) e `/app/logs/status.json` (`WORKER_STATUS`); tudo opt-in.
 - [x] **Base slim:** runtime em `debian:trixie-slim` (~70 MB a menos) com os mesmos pacotes, traduções pt/pt_BR,
-  fontes e fingerprint dos browsers (comparados antes/depois em 10 modos); fontes travadas no portão; SeleniumBase
-  4.59.2 (traz de volta `--disable-popup-blocking` no UC, a correção que pedimos); Dockerfile anterior em `legacy/`.
+  fontes e fingerprint dos browsers (comparados antes/depois em 10 modos); fontes travadas no portão; NSS do Chrome
+  (`/root/.pki/nssdb`, vazio) sempre presente; Dockerfile anterior em `legacy/`. SeleniumBase 4.59.2 (corrige o UC
+  sem a policy) ficou de fora: muda Client Hints/`userAgentData` no modo CDP headless.
 - [ ] **Fase 3:** alinhar `requirements.txt` com o que de fato roda (`cryptography`, `psutil`,
   `oscrypto`); revisar `set -e` x falha no download do profile.

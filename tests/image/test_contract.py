@@ -136,6 +136,15 @@ FONT_MATCH = {
 }
 
 
+def test_chrome_nss_db_exists():
+    """O Chrome só cria ~/.pki/nssdb na primeira conexão TLS: no aquecimento do build isso às vezes acontecia e
+    às vezes não. O build garante o banco (vazio, sem senha), igual ao das imagens publicadas até aqui."""
+    db = Path("/root/.pki/nssdb")
+    assert (db / "cert9.db").is_file() and (db / "key4.db").is_file()
+    listing = subprocess.run(["certutil", "-L", "-d", f"sql:{db}"], capture_output=True, text=True, check=True).stdout
+    assert len([line for line in listing.splitlines() if line.strip()]) == 2  # só o cabeçalho: nenhum certificado
+
+
 @pytest.mark.skipif(FEATURES != {"pjeoffice", "pdf", "vnc", "novnc"},
                     reason="lista travada é a da imagem publicada (os extras de PDF trazem fontes)")
 def test_fonts_are_unchanged():

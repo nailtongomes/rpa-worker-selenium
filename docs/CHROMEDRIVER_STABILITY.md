@@ -55,6 +55,7 @@ já têm SeleniumBase 4.58.x.
 |---|---|
 | 4.30.0, 4.40.0, 4.48.4, 4.50.0, 4.52.0, 4.55.0, 4.57.0, 4.57.1 | ✅ |
 | 4.58.0, 4.58.1, 4.58.2, 4.58.3, 4.58.4, 4.59.0, 4.59.1 | ❌ `Connection refused` ~62 s depois |
+| 4.59.2 (29/11/2026, devolve o `--disable-popup-blocking` no UC) | ✅ mesmo sem a policy |
 
 O diff 4.57.1 → 4.58.0 só tem uma mudança no modo UC que afeta isso: a linha do `--disable-popup-blocking` comentada.
 As duas correções foram confirmadas na 4.59.0: `chromium_arg="--disable-popup-blocking"` e a policy
@@ -165,6 +166,16 @@ Contra a `:latest` atual (sem a correção), o portão **reprova** com `CHROMEDR
   release já trazem o diff do `pip freeze`.
 - **Rollback:** tags `sha-<7>` (GitHub Release) ou um build com `--build-arg SELENIUMBASE_VERSION=<versão anterior>`.
 - `SELENIUMBASE_VERSION=latest` volta ao comportamento antigo (`pip install --upgrade seleniumbase`).
+- **4.59.2 ainda não promovida (30/11/2026).** Ela corrige o UC sem precisar da policy, mas também passou a mandar
+  Client Hints próprios quando o SeleniumBase troca o user agent no modo CDP (CDP headless, ou `agent=`). Medido na
+  imagem, só no CDP puro headless (`sb_cdp.Chrome(headless=True)`), o resto ficou igual:
+  - `navigator.userAgentData.brands` e o cabeçalho `Sec-CH-UA` passam de `"Not.A/Brand";v="24", "Chromium";v="158"`
+    (o que o Chrome 158 da imagem manda em todos os outros modos) para
+    `"Chromium";v="158", "Not.C/Brand";v="78", "Google Chrome";v="158"`;
+  - `getHighEntropyValues()` deixa de vir vazio: `architecture`, `bitness`, `formFactors`, `fullVersionList` e
+    `platformVersion` (versão do kernel do **host**);
+  - a área útil da janela muda (`innerHeight` 1056 → 856).
+  Como a policy de pop-ups já cobre o bug, a imagem fica na 4.59.0 até essa mudança de fingerprint ser aceita.
 
 ## Riscos e limitações
 

@@ -477,7 +477,7 @@ fi
 # ============================================================================
 COPY requirements.txt .
 ARG SELENIUMBASE_REFRESH=""
-ARG SELENIUMBASE_VERSION=4.59.2
+ARG SELENIUMBASE_VERSION=4.59.0
 RUN --mount=type=cache,target=/root/.cache/pip \
     apt-get update \
  && apt-get install -y --no-install-recommends build-essential python3-dev \
@@ -564,6 +564,7 @@ warm = lambda d: (d.get('about:blank'), print(d.capabilities['browserVersion'], 
         [ "$D/$f" -ef "$D/chromedriver" ] || ln -f "$D/chromedriver" "$D/$f" || exit 1; \
     done \
     && test "$(readlink -f "$D/cft_drivers/chrome-linux64/chrome")" = /opt/chrome/chrome \
+    && { [ -f /root/.pki/nssdb/cert9.db ] || certutil -N -d sql:/root/.pki/nssdb --empty-password; } \
     && rm -rf /root/.cache/selenium /tmp/* ~/.cache/pip \
     && mkdir -p /tmp/runtime-root && chmod 700 /tmp/runtime-root
 

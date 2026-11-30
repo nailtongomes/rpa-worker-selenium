@@ -28,7 +28,7 @@ testada no mesmo portão num runner ARM ([receita do servidor ARM](recipes/servi
 | Python | 3.13 (venv em `/opt/venv`) | pacotes em [`requirements.txt`](requirements.txt) |
 | Google Chrome for Testing + ChromeDriver | `ARG CHROME_VERSION` | mesma versão, baixados juntos |
 | Firefox ESR (pt-BR) + GeckoDriver | `ARG FIREFOX_VERSION` / `ARG GECKODRIVER_VERSION` | profile `selenium.default-release` com NSS pronto |
-| SeleniumBase (+ Selenium, fixado por ele) | `ARG SELENIUMBASE_VERSION` (fixo; hoje 4.59.2) | versões novas passam antes pelo canário do nightly; `Driver()`, `Driver(uc=True)` e `Driver(uc=True, cft=True)` prontos com o ChromeDriver e o Chrome da imagem, sem download na hora |
+| SeleniumBase (+ Selenium, fixado por ele) | `ARG SELENIUMBASE_VERSION` (fixo; hoje 4.59.0) | versões novas passam antes pelo canário do nightly; `Driver()`, `Driver(uc=True)` e `Driver(uc=True, cft=True)` prontos com o ChromeDriver e o Chrome da imagem, sem download na hora |
 | PJeOffice Pro (com o Java 8 dele, que também é o `java`/`keytool` do PATH) | 2.5.16 | `BUILD_PJEOFFICE=1` no release |
 | ImageMagick + Ghostscript | Debian | `ENABLE_PDF_TOOLS=1` no release |
 | x11vnc + noVNC | Debian / GitHub | `ENABLE_VNC=1`, `ENABLE_NOVNC=1` no release |
