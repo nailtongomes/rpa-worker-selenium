@@ -225,6 +225,16 @@ O mesmo teste roda no portão do CI e do release. Foi ele que mostrou a causa do
 do ChromeDriver uns 60 s depois de uma navegação: regressão do SeleniumBase 4.58 no modo UC, corrigida na
 imagem. Veja [docs/CHROMEDRIVER_STABILITY.md](docs/CHROMEDRIVER_STABILITY.md).
 
+### Downloads no modo anônimo (`uc=True` + `incognito=True`)
+
+Problema conhecido do Chrome: no modo anônimo, `Browser.setDownloadBehavior` não vale. Com tela aparece a janela
+"Salvar arquivo"; no `headless2` o download some. O contorno é `Page.setDownloadBehavior`, chamado de novo depois
+que o UC reconecta (`uc_open_with_reconnect`, `uc_click`, `uc_gui_*`) ou depois de fechar a aba em que foi
+chamado. O snippet `liberar_downloads()` está em [docs/DOWNLOADS.md](docs/DOWNLOADS.md).
+
+O portão roda esse snippet e confere que o problema continua e que o contorno funciona. Se um Chrome ou
+SeleniumBase novo mudar qualquer um dos dois, o CI fica vermelho.
+
 ### Quanto o script consumiu (para dimensionar)
 
 Ao fim de cada execução (`SCRIPT_URL`, cada iteração do loop e cada tarefa do standby), o log mostra
@@ -618,6 +628,7 @@ Mais detalhes em [`docs/TESTING.md`](docs/TESTING.md).
 - [docs/VNC_CADDY_PROXY.md](docs/VNC_CADDY_PROXY.md) — VNC atrás de proxy reverso
 - [docs/FULL_SMOKE_TEST.md](docs/FULL_SMOKE_TEST.md) — smoke test completo
 - [docs/TESTING.md](docs/TESTING.md) — estratégia de testes
+- [docs/DOWNLOADS.md](docs/DOWNLOADS.md) — downloads no modo anônimo (`uc` + `incognito`): o problema, o contorno e quando reaplicar
 - [docs/CHROMEDRIVER_STABILITY.md](docs/CHROMEDRIVER_STABILITY.md) — `Connection refused` no ChromeDriver: investigação, causa (SeleniumBase 4.58 no UC), testes de estabilidade e versões fixas
 - [AGENTS.md](AGENTS.md) — guia para agentes de IA trabalhando neste repositório
 
