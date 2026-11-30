@@ -154,10 +154,10 @@ Contra a `:latest` atual (sem a correção), o portão **reprova** com `CHROMEDR
 
 ## Versões: fixas, com canário
 
-- `ARG SELENIUMBASE_VERSION=4.59.0` no Dockerfile, a versão que já estava em produção. Ela é instalada num segundo
+- `ARG SELENIUMBASE_VERSION=4.59.2` no Dockerfile (era 4.59.0, a versão que estava em produção). Ela é instalada num segundo
   `pip install`, depois do `requirements.txt`, como o `--upgrade` antigo. Num pip só daria `ResolutionImpossible`: o
   `requirements.txt` fixa `psutil==6.1.0`, que o SeleniumBase novo recusa. O resultado é igual ao de produção
-  (SeleniumBase 4.59.0, Selenium 4.54.0, psutil 7.2.2) e o `pip check` fica limpo. O SeleniumBase fixa o Selenium.
+  (SeleniumBase 4.59.2, Selenium 4.54.0, psutil 7.2.2) e o `pip check` fica limpo. O SeleniumBase fixa o Selenium.
 - **Canário:** todo dia, o job `seleniumbase-canary` do nightly constrói a imagem igual à do release com
   `SELENIUMBASE_VERSION=latest` e roda o `browser_stability.py` com os limites de produção.
   - **Verde:** suba o ARG num PR, que passa pelo portão completo.
@@ -166,16 +166,18 @@ Contra a `:latest` atual (sem a correção), o portão **reprova** com `CHROMEDR
   release já trazem o diff do `pip freeze`.
 - **Rollback:** tags `sha-<7>` (GitHub Release) ou um build com `--build-arg SELENIUMBASE_VERSION=<versão anterior>`.
 - `SELENIUMBASE_VERSION=latest` volta ao comportamento antigo (`pip install --upgrade seleniumbase`).
-- **4.59.2 ainda não promovida (30/11/2026).** Ela corrige o UC sem precisar da policy, mas também passou a mandar
-  Client Hints próprios quando o SeleniumBase troca o user agent no modo CDP (CDP headless, ou `agent=`). Medido na
-  imagem, só no CDP puro headless (`sb_cdp.Chrome(headless=True)`), o resto ficou igual:
+- **4.59.2 (promovida em 30/11/2026, depois do canário verde de 29/11).** Ela corrige o UC sem precisar da policy (a
+  policy continua, como segunda proteção) e passou a mandar Client Hints coerentes com o user agent quando o
+  SeleniumBase troca o user agent no modo CDP (CDP headless, ou `agent=`): antes, os valores de alta entropia vinham
+  vazios, o que destoa de um Chrome normal. Medido na imagem, só o CDP puro headless (`sb_cdp.Chrome(headless=True)`)
+  muda; os modos headful, UC, UC+cft, Selenium e Firefox ficaram iguais:
   - `navigator.userAgentData.brands` e o cabeçalho `Sec-CH-UA` passam de `"Not.A/Brand";v="24", "Chromium";v="158"`
     (o que o Chrome 158 da imagem manda em todos os outros modos) para
     `"Chromium";v="158", "Not.C/Brand";v="78", "Google Chrome";v="158"`;
   - `getHighEntropyValues()` deixa de vir vazio: `architecture`, `bitness`, `formFactors`, `fullVersionList` e
     `platformVersion` (versão do kernel do **host**);
   - a área útil da janela muda (`innerHeight` 1056 → 856).
-  Como a policy de pop-ups já cobre o bug, a imagem fica na 4.59.0 até essa mudança de fingerprint ser aceita.
+  Mudança aceita pelo mantenedor (uso padrão em headful). Quem usa CDP headless deve conferir a detecção no site alvo.
 
 ## Riscos e limitações
 
