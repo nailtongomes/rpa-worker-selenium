@@ -125,6 +125,14 @@ scenario_a1_certificate() {
             /repo/tests/image/test_preflight.py"
 }
 
+scenario_downloads_incognito() {
+    # Problema conhecido: com uc=True + incognito=True o Browser.setDownloadBehavior não vale (janela "Salvar
+    # arquivo" ou download perdido). Confere que ele continua lá e que o contorno dos scripts
+    # (liberar_downloads, lido de docs/DOWNLOADS.md) funciona, inclusive reaplicado depois de reconectar/fechar aba.
+    run_in_image -e USE_XVFB=1 -e USE_OPENBOX=1 \
+        "$IMAGE" bash -c "sleep 5 && $PYTEST --junitxml=/results/junit-downloads.xml /repo/tests/image/test_downloads.py"
+}
+
 scenario_recipe_shutup_and_run() {
     # recipes/shutup-and-run/teste-a1.json como o shutup-and-run roda num PC compartilhado:
     # 1 CPU, 2 GB sem swap, --init, pids 4096, sem portas, certificado repassado (somente
@@ -743,6 +751,7 @@ SCENARIOS=(
     "browsers headless sem display:scenario_headless_no_display"
     "serviços + browsers + integração (Xvfb/OpenBox/PJeOffice/VNC/noVNC):scenario_full_services"
     "certificado A1 (ICP de teste, .p7s, PAdES, Java, browsers com mTLS):scenario_a1_certificate"
+    "downloads no modo anônimo (uc+incognito - o problema continua e o contorno funciona):scenario_downloads_incognito"
     "receita shutup-and-run (teste-a1.json com 1 CPU, 2 GB e certificado repassado):scenario_recipe_shutup_and_run"
     "relay de saída (EGRESS_PROXY_URL - todo o tráfego, DNS, WebRTC, A1):scenario_egress_relay"
     "relay de saída - proxy HTTP e falhas (relay fora do ar, senha errada):scenario_egress_failures"

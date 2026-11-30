@@ -185,6 +185,12 @@ depende do `scrot` e de `XDG_SESSION_TYPE=x11` (o pyscreeze só usa o scrot quan
 só sai do script em `exigir_ajuda()`. Mesmas regras do ping: URL fora do log, nada direto com relay configurado e
 ainda não ligado. Exit code padrão 69 (não 75, que é o "sem trabalho" usual, nem 124/137 do timeout).
 
+**Downloads no modo anônimo:** com `uc=True` + `incognito=True` o Chrome ignora `Browser.setDownloadBehavior`
+(janela "Salvar arquivo" ou download perdido). O contorno fica nos scripts (`Page.setDownloadBehavior`, reaplicado
+depois de reconectar e de fechar a aba), não na imagem: decisão do mantenedor. `tests/image/test_downloads.py` confere
+o problema e o contorno, lendo o snippet de `docs/DOWNLOADS.md`. Se ficar vermelho, a mensagem diz se o problema
+sumiu (atualize o guia e o teste) ou se o contorno quebrou (não publique).
+
 **PJeOffice:** o launcher original (`/opt/pjeoffice/pjeoffice-pro.sh`) nunca é alterado. `PJEOFFICE_JAVA_XMX`
 roda uma cópia ao lado dele (`.pjeoffice-xmx.sh`, que acha o jar pelo próprio diretório) com só o `-Xmx`
 trocado. O `JAVA_TOOL_OPTIONS` não serve para isso: a opção da linha de comando vence.
@@ -311,5 +317,7 @@ noVNC → VNC) devem checar a dependência e pular com aviso, não falhar.
 - [x] **Displays e ajuda humana:** telas da falha também do Xvfb que o `SB(uc=True)` headful abre por conta própria;
   `pyautogui.screenshot()`/`locateOnScreen()` funcionando (`scrot` + `XDG_SESSION_TYPE=x11`, fontes e fingerprint
   iguais); ajuda humana pelo noVNC (`handoff.py`, `HANDOFF_URL`).
+- [x] **Downloads no modo anônimo:** problema do `uc` + `incognito` (Chrome 158/159) e contorno dos scripts
+  vigiados no portão (`tests/image/test_downloads.py`, `docs/DOWNLOADS.md`); a imagem não muda.
 - [ ] **Fase 3:** alinhar `requirements.txt` com o que de fato roda (`cryptography`, `psutil`,
   `oscrypto`); revisar `set -e` x falha no download do profile.
