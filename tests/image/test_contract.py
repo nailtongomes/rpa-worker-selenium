@@ -127,6 +127,42 @@ def test_seleniumbase_is_the_pinned_version():
     assert info["selenium"] == metadata.version("selenium")
 
 
+FONT_MATCH = {
+    "sans-serif": "NotoSans-Regular.ttf", "serif": "NotoSerif-Regular.ttf", "monospace": "DejaVuSansMono.ttf",
+    "Arial": "LiberationSans-Regular.ttf", "Helvetica": "NimbusSans-Regular.otf",
+    "Times New Roman": "LiberationSerif-Regular.ttf", "Courier New": "LiberationMono-Regular.ttf",
+    "Calibri": "Carlito-Regular.ttf", "Cambria": "Caladea-Regular.ttf", "Verdana": "NotoSans-Regular.ttf",
+    "Segoe UI": "NotoSans-Regular.ttf", "emoji": "NotoColorEmoji.ttf",
+}
+
+
+def test_chrome_nss_db_exists():
+    """O Chrome só cria ~/.pki/nssdb na primeira conexão TLS: no aquecimento do build isso às vezes acontecia e
+    às vezes não. O build garante o banco (vazio, sem senha), igual ao das imagens publicadas até aqui."""
+    db = Path("/root/.pki/nssdb")
+    assert (db / "cert9.db").is_file() and (db / "key4.db").is_file()
+    listing = subprocess.run(["certutil", "-L", "-d", f"sql:{db}"], capture_output=True, text=True, check=True).stdout
+    assert len([line for line in listing.splitlines() if line.strip()]) == 2  # só o cabeçalho: nenhum certificado
+
+
+@pytest.mark.skipif(FEATURES != {"pjeoffice", "pdf", "vnc", "novnc"},
+                    reason="lista travada é a da imagem publicada (os extras de PDF trazem fontes)")
+def test_fonts_are_unchanged():
+    """Fingerprint: as fontes que o browser enxerga (canvas, largura de texto, fallback de Arial/Calibri...)
+    são as da imagem publicada. Sites de tribunal comparam isso; mudar fonte é decisão explícita: atualize
+    tests/image/fixtures/fontes.txt e FONT_MATCH no mesmo PR."""
+    expected = [line for line in (Path(__file__).parent / "fixtures" / "fontes.txt").read_text().splitlines()
+                if line and not line.startswith("#")]
+    out = subprocess.run(["fc-list", "--format", "%{family[0]}|%{style[0]}|%{file}\n"],
+                         capture_output=True, text=True, check=True).stdout
+    current = sorted(line for line in out.splitlines() if line)
+    assert sorted(expected) == current, (
+        f"fontes mudaram: +{sorted(set(current) - set(expected))[:10]} -{sorted(set(expected) - set(current))[:10]}")
+    for family, file in FONT_MATCH.items():
+        matched = subprocess.run(["fc-match", family], capture_output=True, text=True, check=True).stdout
+        assert matched.startswith(file + ":"), f"{family} -> {matched.strip()} (esperado {file})"
+
+
 @pytest.mark.parametrize("policy_dir", ["/etc/opt/chrome/policies/managed", "/etc/opt/chrome_for_testing/policies/managed"])
 def test_chrome_allows_popups(policy_dir):
     """O modo UC do SeleniumBase (4.58+) abre páginas 4xx/5xx/reCAPTCHA com window.open() e fecha a aba
