@@ -256,6 +256,7 @@ def test_screens_keep_moves_frames_and_prunes(tmp_path, monkeypatch):
         return True
 
     monkeypatch.setattr(we, "grab_screen", fake_grab)
+    monkeypatch.setattr(we, "X11_SOCKETS", tmp_path / "sem-x11")
     to = tmp_path / "falhas"
     for i in range(4):
         (to / f"2020010{i}-000000").mkdir(parents=True)
@@ -268,6 +269,48 @@ def test_screens_keep_moves_frames_and_prunes(tmp_path, monkeypatch):
     newest = to / kept[-1]
     assert len(list(newest.glob("tela-*.jpg"))) == 2  # a da execução + a do fim
     assert not frames.exists()
+
+
+def test_extra_displays_are_the_other_live_x_servers(tmp_path, monkeypatch):
+    for name in ("X99", "X1003", "X7", "Xlixo", "X1004", "X1005", "X1006"):
+        (tmp_path / name).touch()
+    monkeypatch.setattr(we, "MAX_EXTRA_DISPLAYS", 3)
+    assert we.extra_displays(":99", tmp_path) == [":7", ":1003", ":1004"]
+    assert we.extra_displays(":99.0", tmp_path)[0] == ":7"
+    assert we.extra_displays(":99", tmp_path / "nao-existe") == []
+
+
+def test_screens_cover_the_seleniumbase_display_too(tmp_path, monkeypatch):
+    """SB(uc=True) headful sem headed=True: o browser vai para um Xvfb próprio (:1003)."""
+    sockets = tmp_path / "x11"
+    sockets.mkdir()
+    (sockets / "X99").touch()
+    (sockets / "X1003").touch()
+    monkeypatch.setattr(we, "X11_SOCKETS", sockets)
+    grabbed = []
+
+    def fake_grab(target, display):
+        grabbed.append(display)
+        target.write_bytes(b"jpg")
+        return True
+
+    monkeypatch.setattr(we, "grab_screen", fake_grab)
+    moments = iter(f"20260101-00000{i}" for i in range(10))
+    monkeypatch.setattr(we.time, "strftime", lambda _fmt: next(moments))
+    shots = tmp_path / "telas"
+    shots.mkdir()
+    for _ in range(5):  # watch: só as WATCH_FRAMES mais recentes de cada display ficam
+        we.grab_all(shots, ":99")
+        we.prune_frames(shots)
+    names = [f.name for f in we.frames(shots)]
+    assert names == sorted(f"tela-20260101-00000{i}{tag}.jpg" for i in (2, 3, 4) for tag in ("", "-d1003"))
+    assert set(grabbed) == {":99", ":1003"}
+
+    to = tmp_path / "falhas"
+    assert we.main(["screens", "keep", "--dir", str(shots), "--to", str(to), "--display", ":99"]) == 0
+    (saved,) = list(to.iterdir())
+    fim = sorted(p.name for p in saved.glob("*-fim.jpg"))
+    assert len(fim) == 2 and fim[0].endswith("-d1003-fim.jpg") and we.frame_display(saved / fim[0]) == "1003"
 
 
 def test_screens_keep_without_display_only_warns(tmp_path, monkeypatch, capsys):

@@ -211,3 +211,10 @@ def test_runtime_uses_the_slim_base_with_the_base_translations(dockerfile_text):
         assert f"COPY --from=debian:trixie /usr/share/locale/{lang}/ /usr/share/locale/{lang}/" in dockerfile_text
     previous = (REPO_ROOT / "legacy" / "Dockerfile.trixie-base-completa").read_text()
     assert re.findall(r"^FROM (\S+)", previous, re.MULTILINE) == ["debian:trixie-slim", "debian:trixie"]
+
+
+def test_pyautogui_screenshots_work_on_xvfb(dockerfile_text):
+    """pyscreeze só usa o scrot quando XDG_SESSION_TYPE=x11 (sem isso, screenshot() pede gnome-screenshot)."""
+    runtime = dockerfile_text.split("FROM debian:trixie-slim\n", 1)[1]
+    assert re.search(r"^\s+scrot \\$", runtime, re.M)
+    assert re.search(r"^\s+XDG_SESSION_TYPE=x11 \\$", runtime, re.M)

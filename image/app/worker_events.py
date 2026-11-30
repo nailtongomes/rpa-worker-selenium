@@ -9,7 +9,9 @@ Chamado pelo entrypoint; nunca muda o exit code do worker (falhas viram aviso no
             <url>/start antes, <url>/<exit code> depois (0 = ok). Com {evento}, {status} ou
             {exit_code} na URL, ela vira um modelo (Uptime Kuma, Cronitor...)
     screens telas do Xvfb para a falha (SCREENSHOT_ON_FAIL=1): ``watch`` guarda as últimas durante a
-            execução; ``keep`` tira a última e move tudo para /app/logs/falhas/<data>/
+            execução; ``keep`` tira a última e move tudo para /app/logs/falhas/<data>/. Além do
+            DISPLAY do worker, pega os outros Xvfb vivos (o SB(uc=True) headful sem headed=True abre
+            um próprio, ex. :1003): esses viram tela-<data>-d1003.jpg
     post    fim do container (LOG_POST_URL ou LOG_POST_URL_FILE): POST com as últimas
             LOG_POST_LINES linhas do log, exit code, duração e resumo de recursos; com
             LOG_POST_FULL=1 (ou telas da falha) vira multipart com worker.txt e as telas
@@ -42,7 +44,9 @@ FAILURES_DIR = Path("/app/logs/falhas")
 IMAGE_INFO = Path("/app/image_info.json")
 FULL_LOG_MAX = 20 * 1024 * 1024  # anexo worker.txt: no máximo os últimos 20 MB
 PING_TIMEOUT = 10
-WATCH_FRAMES = 3  # telas guardadas durante a execução (as mais recentes)
+WATCH_FRAMES = 3  # telas guardadas durante a execução (as mais recentes, por display)
+X11_SOCKETS = Path("/tmp/.X11-unix")
+MAX_EXTRA_DISPLAYS = 3  # outros Xvfb capturados além do DISPLAY do worker
 
 
 def _timestamp() -> str:
@@ -249,8 +253,56 @@ def grab_screen(target: Path, display: str) -> bool:
     return False
 
 
+def display_number(display: str) -> str:
+    """':99' / ':99.0' / 'localhost:99' -> '99'."""
+    return display.rpartition(":")[2].split(".")[0]
+
+
+def extra_displays(primary: str, sockets: Optional[Path] = None) -> list:
+    """Outros Xvfb vivos além do DISPLAY do worker, pelos sockets em /tmp/.X11-unix.
+
+    O SeleniumBase em ``SB(uc=True)`` headful (sem ``headed=True``) abre um Xvfb próprio e põe o
+    browser lá: sem isso, a tela da falha mostraria o display do worker vazio. Socket velho (Xvfb
+    que já saiu) só faz a captura falhar, sem tela.
+    """
+    try:
+        found = sorted((sockets or X11_SOCKETS).glob("X*"))
+    except OSError:
+        return []
+    own = display_number(primary)
+    numbers = [p.name[1:] for p in found if p.name[1:].isdigit() and p.name[1:] != own]
+    return [f":{n}" for n in sorted(numbers, key=int)][:MAX_EXTRA_DISPLAYS]
+
+
+def grab_all(directory: Path, primary: str, suffix: str = "") -> int:
+    """Uma tela de cada display (o do worker e os extras); devolve quantas saíram."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    saved = 0
+    for display in [primary] + extra_displays(primary):
+        tag = "" if display == primary else f"-d{display_number(display)}"
+        if grab_screen(directory / f"tela-{stamp}{tag}{suffix}.jpg", display):
+            saved += 1
+    return saved
+
+
 def frames(directory: Path) -> list:
     return sorted(directory.glob("tela-*.jpg"))
+
+
+def frame_display(frame: Path) -> str:
+    """'' para o display do worker; o número para os outros (tela-<data>-d1003.jpg)."""
+    match = re.search(r"-d(\d+)(?:-fim)?\.jpg$", frame.name)
+    return match.group(1) if match else ""
+
+
+def prune_frames(directory: Path, keep: int = WATCH_FRAMES) -> None:
+    """Só as ``keep`` telas mais recentes de cada display."""
+    by_display: dict = {}
+    for frame in frames(directory):
+        by_display.setdefault(frame_display(frame), []).append(frame)
+    for group in by_display.values():
+        for old in group[:-keep]:
+            old.unlink(missing_ok=True)
 
 
 def cmd_screens_watch(args) -> int:
@@ -259,10 +311,8 @@ def cmd_screens_watch(args) -> int:
     directory.mkdir(parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     while True:
-        target = directory / f"tela-{time.strftime('%Y%m%d-%H%M%S')}.jpg"
-        grab_screen(target, args.display)
-        for old in frames(directory)[:-WATCH_FRAMES]:
-            old.unlink(missing_ok=True)
+        grab_all(directory, args.display)
+        prune_frames(directory)
         time.sleep(args.interval)
 
 
@@ -270,7 +320,7 @@ def cmd_screens_keep(args) -> int:
     """Falhou: tira a última tela e guarda as da execução em /app/logs/falhas/<data>/."""
     directory = Path(args.dir)
     directory.mkdir(parents=True, exist_ok=True)
-    grab_screen(directory / f"tela-{time.strftime('%Y%m%d-%H%M%S')}-fim.jpg", args.display)
+    grab_all(directory, args.display, "-fim")
     saved = frames(directory)
     if not saved:
         say("⚠️  SCREENSHOT_ON_FAIL: não foi possível capturar a tela")

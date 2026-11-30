@@ -132,3 +132,116 @@ def test_screen_recording_writes_file():
             return
         time.sleep(1)
     pytest.fail(f"nenhum .mp4 com conteúdo em {recordings}")
+
+
+@_needs("USE_XVFB")
+def test_pyautogui_sees_the_screen(tmp_path):
+    """pyautogui.screenshot()/locateOnScreen() (clique por imagem) precisam do scrot + XDG_SESSION_TYPE=x11."""
+    code = (
+        "import pyautogui, sys\n"
+        "shot = pyautogui.screenshot()\n"
+        "print(shot.size)\n"
+        "shot.crop((0, 0, 40, 40)).save(sys.argv[1])\n"
+        "print(pyautogui.locateOnScreen(sys.argv[1]))\n"
+    )
+    result = subprocess.run(["python", "-c", code, str(tmp_path / "canto.png")], capture_output=True,
+                            text=True, timeout=60)
+    assert result.returncode == 0, result.stderr[-1500:]
+    width, height = os.getenv("SCREEN_WIDTH", "1600"), os.getenv("SCREEN_HEIGHT", "900")
+    assert result.stdout.splitlines()[0] == f"({width}, {height})", result.stdout
+    assert "left=" in result.stdout, result.stdout
+
+
+@_needs("USE_XVFB")
+def test_failure_screens_include_the_seleniumbase_display(tmp_path):
+    """SB(uc=True) headful sem headed=True abre um Xvfb próprio: a tela da falha precisa pegá-lo."""
+    page = tmp_path / "pagina.html"
+    page.write_text("<body style='background:#1565c0;color:#fff;font:64px sans-serif'>TELA-DO-SB</body>")
+    code = (
+        "import os, sys, time\n"
+        "from seleniumbase import SB\n"
+        "with SB(uc=True) as sb:\n"
+        "    sb.open(sys.argv[1])\n"
+        "    print('DISPLAY', os.environ['DISPLAY'], flush=True)\n"
+        "    time.sleep(25)\n"
+    )
+    sb = subprocess.Popen(["python", "-c", code, page.as_uri()], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, cwd=tmp_path)
+    try:
+        line = ""
+        deadline = time.time() + 90
+        while time.time() < deadline and not line.startswith("DISPLAY"):
+            line = sb.stdout.readline()
+            if not line and sb.poll() is not None:
+                break
+        assert line.startswith("DISPLAY"), f"SB não abriu: {line}"
+        sb_display = line.split()[1]
+        assert sb_display != DISPLAY, "o SB passou a usar o display do worker: este teste perdeu o sentido"
+        time.sleep(2)
+        to = tmp_path / "falhas"
+        result = subprocess.run(["python", "/app/worker_events.py", "screens", "keep", "--dir",
+                                 str(tmp_path / "telas"), "--to", str(to), "--display", DISPLAY],
+                                capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+        (saved,) = list(to.iterdir())
+        number = sb_display.rpartition(":")[2]
+        shot = saved / next(p.name for p in saved.iterdir() if p.name.endswith(f"-d{number}-fim.jpg"))
+        from PIL import Image  # noqa: PLC0415
+
+        colors = Image.open(shot).convert("RGB").getcolors(1 << 20)
+        blue = sum(n for n, (r, g, b) in colors if b > 150 and r < 60)
+        assert blue > 50_000, f"a tela {shot.name} não mostra a página do SB ({blue} px azuis)"
+    finally:
+        sb.kill()
+        sb.wait(timeout=30)
+
+
+@_needs("USE_XVFB")
+def test_handoff_window_and_notice(tmp_path):
+    """/app/handoff.py: aviso no HANDOFF_URL, janela no display do VNC, "Concluí" pelo teclado."""
+    import json  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+    from http.server import BaseHTTPRequestHandler, HTTPServer  # noqa: PLC0415
+
+    got = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - API do http.server
+            got.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Receiver)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {**os.environ, "HANDOFF_URL": f"http://127.0.0.1:{server.server_port}/hook/SEGREDO",
+           "HANDOFF_VNC_URL": "https://vnc.example.com/vnc.html", "HANDOFF_DONE_FILE": str(tmp_path / "ok")}
+    for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+        env.pop(name, None)
+    helper = subprocess.Popen(["python", "/app/handoff.py", "2FA de teste", "--prazo", "60"], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        window = ""
+        deadline = time.time() + 30
+        while time.time() < deadline and not window:
+            found = subprocess.run(["xdotool", "search", "--name", "Ajuda para o worker"], capture_output=True,
+                                   text=True, env={**os.environ, "DISPLAY": DISPLAY})
+            window = found.stdout.split()[-1] if found.stdout.split() else ""
+            time.sleep(0.5)
+        assert window, "a janela de ajuda não apareceu no display do VNC"
+        time.sleep(1)
+        x11 = {**os.environ, "DISPLAY": DISPLAY}
+        subprocess.run(["xdotool", "windowactivate", "--sync", window], env=x11, capture_output=True, timeout=10)
+        subprocess.run(["xdotool", "key", "Return"], env=x11, check=True, timeout=10)  # "Concluí" é o padrão
+        out, _ = helper.communicate(timeout=30)
+    finally:
+        if helper.poll() is None:
+            helper.kill()
+        server.shutdown()
+    assert helper.returncode == 0, out
+    assert [g["evento"] for g in got] == ["ajuda_pedida", "ajuda_concluida"], got
+    assert got[0]["motivo"] == "2FA de teste" and "https://vnc.example.com/vnc.html" in got[0]["text"]
+    assert got[1]["como"] == "botao"
+    assert "SEGREDO" not in out and "✅ Ajuda concluída (botao" in out, out

@@ -133,6 +133,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HOME=/root \
     MOZ_ALLOW_ROOT=1 \
     XDG_RUNTIME_DIR=/tmp/runtime-root \
+    XDG_SESSION_TYPE=x11 \
     CHROME_PROFILE_URL=${CHROME_PROFILE_URL}
 
 # Install core system dependencies and desktop environment components
@@ -219,6 +220,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xdotool \
     # xautomation \
     xclip \
+    # pyautogui.screenshot()/locateOnScreen() on Xvfb: pyscreeze needs scrot plus
+    # XDG_SESSION_TYPE=x11 (ENV above); no fonts or other packages come with it
+    scrot \
     # Process management
     procps \
     psmisc \
