@@ -871,9 +871,11 @@ def _single_prelude(job):
             f"download_and_execute() {{ {job}; }}\n")
 
 
+# exec: o script é o próprio filho do timeout. O GNU timeout (o da imagem) manda o SIGKILL ao grupo
+# todo; o do uutils (runner Ubuntu 26.04 do CI) só ao filho, e um neto sobreviveria ao teste.
 @pytest.mark.parametrize("job, rc, message", [
-    ("python3 -c 'import time; time.sleep(30)'", 124, "script stopped with SIGTERM"),
-    ("python3 -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'", 137,
+    ("exec python3 -c 'import time; time.sleep(30)'", 124, "script stopped with SIGTERM"),
+    ("exec python3 -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'", 137,
      "ignored SIGTERM"),
 ])
 def test_deadline_enforce_stops_the_single_run(tmp_path, job, rc, message):
