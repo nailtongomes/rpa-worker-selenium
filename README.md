@@ -286,6 +286,49 @@ Para medir um comando avulso: `python /app/resource_usage.py run -- python meu_s
 `https://usuario:token@...`). O log mostra só o caminho: usuário/senha e o valor de todo
 parâmetro da query viram `***`.
 
+### Variáveis por JSON (`WORKER_ENV_JSON`, `WORKER_ENV_FILE`, `WORKER_ENV_URL`)
+
+Quando o orquestrador gera as variáveis de cada execução, em vez de dezenas de `-e` vai um JSON só:
+
+```bash
+docker run --rm -e WORKER_ENV_JSON='{"SCRIPT_URL": "https://.../job.py", "USE_XVFB": true, "LOTE": 7}' \
+  ghcr.io/nailtongomes/rpa-worker-selenium:latest
+```
+
+| Fonte | Quando é lida | Pode trazer |
+|---|---|---|
+| `WORKER_ENV_FILE` (arquivo montado) | antes de tudo | qualquer variável permitida, inclusive `EGRESS_*` |
+| `WORKER_ENV_JSON` (o JSON, ou o JSON em base64) | antes de tudo; vence o arquivo | idem |
+| `WORKER_ENV_URL` (ou `WORKER_ENV_URL_FILE`) | na partida, depois do relay de saída | tudo menos `EGRESS_*`, `DISPLAY` e `FIREFOX_PROFILE_DIR` (já usadas) |
+
+- **Modo (`WORKER_ENV_MODE`):** `preencher` (padrão) só define o que ainda não existe; a prioridade é
+  `docker run -e` > JSON/arquivo > URL > padrões da imagem. `substituir` faz o JSON vencer, e `null` apaga a variável.
+- **Formato:** um objeto `{"NOME": valor}`. Texto e número viram texto; `true`/`false` viram `1`/`0` (como os
+  `USE_*`). Objeto, lista, nome fora de `MAIUSCULAS_COM_UNDERLINE` e variáveis do sistema (`PATH`, `LD_*`,
+  `PYTHON*`, `HOME`, proxies) reprovam o JSON.
+- **Validação:** as variáveis da imagem são conferidas pelo formato (`USE_*` só 0/1, `WORKER_TIMEOUT` duração,
+  portas, URLs `http(s)://`, `SCRIPT_SHA256`...). As do seu script passam como vierem.
+- **Falhou, para:** JSON inválido, variável incompatível ou URL que não responde (3 tentativas,
+  `WORKER_ENV_TIMEOUT`=20 s cada) encerram o container com **exit 78**, sem rodar nada com metade da configuração.
+- **Sigilo:** o log mostra só os nomes, nunca os valores; a URL aparece só como esquema e host;
+  `WORKER_ENV_JSON` sai do ambiente do script (ele recebe as variáveis, não o JSON).
+  `/app/tmp/worker-env.json` diz de onde veio cada variável, sem os valores.
+- **Conferir antes:** `docker run --rm -v $PWD/vars.json:/vars.json <imagem> python /app/worker_env.py check /vars.json --url`.
+
+Uma variável da URL que a partida já usou é aplicada onde dá: `LOG_POST_URL` liga a captura do log a partir dali
+e `WORKER_STATUS=1` cria o `status.json`. Vale para todos os modos (execução única, loop, standby e comando
+direto), uma vez por container.
+
+### Segredos fora do que sai do container
+
+O POST do fim (`LOG_POST_URL`) e o `status.json` passam por uma máscara: o valor de toda variável com nome de
+segredo (`*PASSWORD*`, `*SENHA*`, `*TOKEN*`, `*SECRET*`, `*APIKEY*`, `*_KEY`, `*CREDENTIAL*`...) vira `***`,
+inclusive quando vem de um `<NOME>_FILE`; as URLs com token (`SCRIPT_URL`, `HELPER_URLS`, `PING_URL`,
+`LOG_POST_URL`, `HANDOFF_URL`, `EGRESS_PROXY_URL`, `WORKER_ENV_URL`) viram esquema e host. Para outras
+variáveis, liste os nomes em `WORKER_MASK_VARS` (ex.: `WORKER_MASK_VARS=CLIENTE_CPF,CONTA`; pode vir no
+próprio JSON das variáveis). Valores com menos
+de 4 caracteres não são mascarados. O `docker logs` mostra a saída do script como ela é.
+
 ### Conferir o script baixado (`SCRIPT_SHA256`)
 
 Com `SCRIPT_SHA256=<saída do sha256sum>`, o worker só executa o `SCRIPT_URL` se o arquivo baixado
@@ -319,6 +362,8 @@ erro, falha na partida ou `docker stop`. No loop, o POST também só acontece no
 - Sem anexos, o corpo é JSON:
   - `container`, `worker_id`, `imagem`, `modo` (`script`/`loop`/`standby`) e `script`;
   - `exit_code` e `motivo` (`concluido`, `falha` ou `parado`, no `docker stop`);
+  - `causa`, o exit code em palavras (veja [Causa do fim](#causa-do-fim-e-retorno-do-script));
+  - `retorno`, o JSON que o script gravou em `WORKER_RESULT_FILE` (se gravou);
   - `execucao_id` e `iteracao` da última execução (`WORKER_RUN_ID`, `WORKER_ITERATION`; vazios no standby);
   - `inicio`, `fim` e `duracao_s`;
   - `recursos`, o último resumo de CPU/memória;
@@ -346,8 +391,8 @@ docker run --rm -e SCRIPT_URL=https://.../job.py \
 - **Relay:** com relay de saída configurado, o POST sai pelo relay. Se o container parar antes de o relay
   subir, nada é enviado direto.
 - **Comando direto:** não se aplica (`docker run imagem <comando>`, que substitui o entrypoint).
-- **Segredos no log:** o que o seu script imprime vai como está. O entrypoint mascara as URLs dele e nunca
-  registra senhas, mas não controla a saída do script.
+- **Segredos no log:** os valores de variáveis com nome de segredo e das URLs com token viram `***` no POST
+  ([veja](#segredos-fora-do-que-sai-do-container)); outro dado sensível que o script imprima vai como está.
 
 ### Tela da falha (`SCREENSHOT_ON_FAIL=1`)
 
@@ -382,7 +427,8 @@ Para outros serviços, a URL vira um modelo quando contém `{evento}` (`start`/`
 (`up`/`down`) ou `{exit_code}`. Por exemplo, no Uptime Kuma:
 `PING_URL=https://kuma.exemplo.com/api/push/<token>?status={status}&msg={evento}`.
 
-`{run_id}` vira o `WORKER_RUN_ID` da execução. No healthchecks.io,
+`{causa}` vira a [causa do fim](#causa-do-fim-e-retorno-do-script) (vazia no `/start`), ex.:
+`...?status={status}&msg={causa}`. `{run_id}` vira o `WORKER_RUN_ID` da execução. No healthchecks.io,
 `PING_URL=https://hc-ping.com/<uuid>?rid={run_id}` junta o início e o fim de cada execução e mostra a duração
 (a query fica no fim: `.../start?rid=...`).
 
@@ -453,6 +499,9 @@ De onde vem o prazo:
 - **Standby:** `WORKER_TIMEOUT` depois de a tarefa começar; no prazo o script é morto.
 - **Execução única e comando direto:** a imagem não tem limite. Defina `WORKER_DEADLINE_SECS` com o limite do
   orquestrador (ex.: o `timeout_secs` do shutup-and-run), contado da partida do container. Sem ele, fica vazio.
+  Com `WORKER_DEADLINE_ENFORCE=1` (só na execução única com `SCRIPT_URL`), a própria imagem aplica o prazo como
+  no loop: SIGTERM no `WORKER_EXEC_DEADLINE`, SIGKILL `WORKER_KILL_AFTER` segundos depois, exit `124`/`137`. Se o
+  prazo já passou quando o script ia começar, ele não roda (exit `124`). Sem a variável, o prazo só informa.
 
 Para sair antes do corte, use `/app/worker_time.py`:
 
@@ -492,13 +541,43 @@ Worker em loop por dias acumula memória (Chrome, Java) e arquivos. Com `WORKER_
 nunca no meio de uma, e a política de restart (`--restart=always` ou `unless-stopped`; `on-failure` não serve,
 porque o exit é 0) sobe um container novo. Com `WORKER_STATUS=1`, a fase fica `reciclando`. Desligado por padrão.
 
+### Causa do fim e retorno do script
+
+`causa` diz o exit code em palavras, para o painel não precisar conhecer os códigos da imagem. Vai no
+`status.json` (`ultima.causa`), no POST do fim e no ping (`{causa}`):
+
+| `causa` | Quando |
+|---|---|
+| `ok` | exit 0 |
+| `sem_trabalho` | loop: exit `WORKER_IDLE_EXIT_CODE` |
+| `tempo_esgotado` | 124: SIGTERM no prazo (`WORKER_TIMEOUT`, `WORKER_DEADLINE_ENFORCE`) |
+| `morto` | 137: SIGKILL (memória, ou não saiu depois do SIGTERM do prazo) |
+| `config_invalida` | 78: `WORKER_ENV_*` inválido (ou o script usou o EX_CONFIG) |
+| `ajuda_humana` | `HANDOFF_EXIT_CODE` (69): `exigir_ajuda()` sem ajuda |
+| `sinal_N` | 128+N: morto pelo sinal N (ex.: `sinal_11`, falha de segmentação) |
+| `parado` | POST do `docker stop` |
+| `falha` | qualquer outro |
+
+O `motivo` do POST (`concluido`/`falha`/`parado`) e o `resultado` do status continuam como eram.
+
+**Retorno do script (`WORKER_RESULT_FILE`).** A cada execução o script recebe em `WORKER_RESULT_FILE`
+(`/app/tmp/retorno.json`) um caminho onde pode gravar um JSON pequeno (até 64 KB) com o que fez; o arquivo da
+execução anterior é apagado antes. Ele vai para o `status.json` (`ultima.retorno`) e para o POST do fim
+(`retorno`), com os segredos mascarados:
+
+```python
+import json, os
+with open(os.environ["WORKER_RESULT_FILE"], "w") as fh:
+    json.dump({"processos": 42, "erros": 1}, fh)
+```
+
 ### Estado do worker (`WORKER_STATUS=1`)
 
 O worker grava `/app/logs/status.json` a cada mudança de fase, com:
 
 - `fase`: `iniciando`, `pronto`, `executando`, `esperando`, `standby`, `reciclando` ou `encerrado`;
 - `desde`, a iteração e a execução atual (início, `id` e `prazo`);
-- `ultima`: exit code, resultado, duração e `id`;
+- `ultima`: exit code, resultado, `causa`, duração, `id` e `retorno` (o JSON do script, se houver);
 - `contadores`: `ok`, `falha`, `tempo_esgotado` e `sem_trabalho`;
 - `proxima_em`;
 - `partida`: o tempo de partida de cada serviço ligado (Xvfb, OpenBox, PJeOffice, VNC, preflight).
@@ -530,6 +609,12 @@ antigo (aceitar o fallback via `requests`).
 | `WORKER_TIMEOUT` | `3600` | Timeout por iteração/tarefa (s) |
 | `WORKER_KILL_AFTER` | `30` | Loop: segundos entre o SIGTERM do timeout e o SIGKILL, para o script que não para sozinho |
 | `WORKER_DEADLINE_SECS` | — | Execução única/comando direto: prazo do script, contado da partida do container (ex.: o timeout do orquestrador). Vira `WORKER_EXEC_DEADLINE` |
+| `WORKER_DEADLINE_ENFORCE` | `0` | Execução única: `1` = a imagem manda o SIGTERM no prazo (`WORKER_DEADLINE_SECS`) e o SIGKILL `WORKER_KILL_AFTER` s depois (exit 124/137) |
+| `WORKER_RESULT_FILE` | `/app/tmp/retorno.json` | Onde o script grava o JSON de retorno (vai no `status.json` e no POST) |
+| `WORKER_ENV_JSON` / `WORKER_ENV_FILE` | — (desligado) | Variáveis por JSON (ou base64), lidas antes de tudo; inválido = exit 78 |
+| `WORKER_ENV_URL` / `WORKER_ENV_URL_FILE` / `WORKER_ENV_TIMEOUT` | — / — / `20` | JSON de variáveis baixado na partida (depois do relay); falha = exit 78 |
+| `WORKER_ENV_MODE` | `preencher` | `preencher`: só o que não veio no `docker run`; `substituir`: o JSON vence (`null` apaga) |
+| `WORKER_MASK_VARS` | — | Nomes de variáveis (vírgula) cujos valores viram `***` no POST e no `status.json`, além das com nome de segredo |
 | `WORKER_STOP_GRACE` | `0` | `docker stop`: segundos que o script tem para terminar (recebe SIGTERM) antes de os serviços caírem; `0` = como sempre |
 | `WORKER_STOP_EXIT_CODE` | — (`0`) | Exit code do container parado por sinal (`docker stop`), ex.: `143` |
 | `WORKER_MAX_ITERATIONS` / `WORKER_MAX_UPTIME` | `0` / `0` | Loop: sai com exit 0 depois de N iterações / desse tempo (s, `12h`, `2d`), para o restart subir um container novo; `0` = nunca |

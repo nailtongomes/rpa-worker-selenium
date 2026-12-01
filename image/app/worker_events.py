@@ -17,6 +17,14 @@ Chamado pelo entrypoint; nunca muda o exit code do worker (falhas viram aviso no
             LOG_POST_FULL=1 (ou telas da falha) vira multipart com worker.txt e as telas
 
 A URL (com token no caminho ou na query) nunca aparece no log: só esquema e host, e com o relay de saída configurado nada sai direto.
+
+Segredos: o que sai do container (POST e ``status.json``) passa por ``mask``: valores de variáveis com
+nome de segredo (``*PASSWORD*``, ``*SENHA*``, ``*TOKEN*``, ``*SECRET*``, ``*_KEY``...), das URLs com
+token (``SCRIPT_URL``, ``PING_URL``...; viram esquema e host), dos ``<NOME>_FILE`` dessas variáveis e das
+listadas em ``WORKER_MASK_VARS`` viram ``***``. Valores com menos de 4 caracteres ficam como estão.
+
+``causa`` diz o exit code em palavras (status, ping e POST); ``retorno`` é o JSON que o script gravou em
+``WORKER_RESULT_FILE`` (status e POST).
 """
 
 import argparse
@@ -47,6 +55,13 @@ PING_TIMEOUT = 10
 WATCH_FRAMES = 3  # telas guardadas durante a execução (as mais recentes, por display)
 X11_SOCKETS = Path("/tmp/.X11-unix")
 MAX_EXTRA_DISPLAYS = 3  # outros Xvfb capturados além do DISPLAY do worker
+RESULT_MAX = 64 * 1024  # retorno do script (WORKER_RESULT_FILE)
+SECRET_NAME = re.compile(r"PASSWORD|PASSWD|SENHA|TOKEN|SECRET|SEGREDO|APIKEY|API_KEY|PRIVATE_KEY|CREDENTIAL|"
+                         r"_KEY$|^KEY$|_PASS$|_PWD$")
+# URLs que costumam levar token: no texto viram esquema e host (CHROME_PROFILE_URL é pública, por decisão)
+SECRET_URLS = ("SCRIPT_URL", "HELPER_URLS", "LOG_POST_URL", "PING_URL", "HANDOFF_URL", "EGRESS_PROXY_URL",
+               "WORKER_ENV_URL")
+MASK_MIN = 4
 
 
 def _timestamp() -> str:
@@ -89,6 +104,113 @@ def hide_text(text: str, url: str) -> str:
     return re.sub(r"https?://[^\s'\"<>]+", lambda m: hide_url(m.group(0)), text)
 
 
+# --- segredos --------------------------------------------------------------------
+
+def _file_secret(path: str) -> str:
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(4096).decode("utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
+
+
+def secret_values(environ=None) -> list:
+    """[(valor, troca)] dos segredos do ambiente, do mais longo para o mais curto."""
+    environ = os.environ if environ is None else environ
+    extra = set(re.split(r"[\s,;]+", environ.get("WORKER_MASK_VARS", "").strip())) - {""}
+    found = {}
+
+    def add(value: str, url: bool) -> None:
+        value = value.strip()
+        if len(value) < MASK_MIN:
+            return
+        if url:
+            for part in re.split(r"\s*,\s*", value) if "," in value else [value]:
+                if len(part) >= MASK_MIN:
+                    found[part] = hide_url(part) if re.match(r"^[a-z][a-z0-9+.-]*://", part, re.I) else "***"
+        else:
+            found[value] = "***"
+
+    for name, value in environ.items():
+        base = name[:-5] if name.endswith("_FILE") else name
+        is_url = base in SECRET_URLS
+        if not (is_url or base in extra or SECRET_NAME.search(base)):
+            continue
+        if name.endswith("_FILE"):
+            add(_file_secret(value), is_url)
+        else:
+            add(value, is_url)
+    return sorted(found.items(), key=lambda item: len(item[0]), reverse=True)
+
+
+def mask(obj, secrets: Optional[list] = None):
+    """Texto (ou dict/list com textos) sem os valores dos segredos."""
+    secrets = secret_values() if secrets is None else secrets
+    if not secrets:
+        return obj
+    if isinstance(obj, str):
+        for value, replacement in secrets:
+            if value in obj:
+                obj = obj.replace(value, replacement)
+        return obj
+    if isinstance(obj, dict):
+        return {mask(k, secrets) if isinstance(k, str) else k: mask(v, secrets) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [mask(v, secrets) for v in obj]
+    return obj
+
+
+# --- causa e retorno ---------------------------------------------------------------
+
+def handoff_exit_code() -> int:
+    try:
+        code = int(os.getenv("HANDOFF_EXIT_CODE", ""))
+    except ValueError:
+        return 69
+    return code if 1 <= code <= 255 and code not in (124, 137) else 69
+
+
+def causa(exit_code: Optional[int], stopped: bool = False, idle: bool = False) -> str:
+    """O exit code em palavras, para painéis que não conhecem os códigos da imagem."""
+    if stopped:
+        return "parado"  # docker stop (SIGTERM)
+    if idle:
+        return "sem_trabalho"  # WORKER_IDLE_EXIT_CODE
+    if exit_code is None:
+        return "desconhecida"
+    if exit_code == 0:
+        return "ok"
+    if exit_code == 124:
+        return "tempo_esgotado"  # SIGTERM no prazo (WORKER_TIMEOUT / WORKER_DEADLINE_ENFORCE)
+    if exit_code == 137:
+        return "morto"  # SIGKILL: memória (OOM) ou não saiu depois do SIGTERM do prazo
+    if exit_code == 78:
+        return "config_invalida"  # WORKER_ENV_* inválido (ou o script, EX_CONFIG)
+    if exit_code == handoff_exit_code():
+        return "ajuda_humana"  # handoff.exigir_ajuda() sem ajuda no prazo
+    if 128 < exit_code <= 128 + 64:
+        return f"sinal_{exit_code - 128}"
+    return "falha"
+
+
+def read_result(path: Optional[str] = None):
+    """O JSON de WORKER_RESULT_FILE (None sem arquivo; texto explicando quando é inválido)."""
+    path = path or os.getenv("WORKER_RESULT_FILE", "")
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(RESULT_MAX + 1)
+    except OSError:
+        return None
+    if len(data) > RESULT_MAX:
+        return f"inválido: maior que {RESULT_MAX // 1024} KB"
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "inválido: não é JSON"
+
+
 def secret_url(name: str) -> Optional[str]:
     """<NAME>_FILE (preferido: não aparece no docker inspect) ou <NAME>; None se desligado."""
     url_file = os.getenv(f"{name}_FILE", "")
@@ -129,10 +251,16 @@ def image_revision() -> dict:
 # --- status -------------------------------------------------------------------
 
 def parse_value(raw: str):
-    """``@now`` = agora; ``@in:N`` = daqui a N s; ``@at:EPOCH`` = esse instante; números viram números;
+    """``@now`` = agora; ``@in:N`` = daqui a N s; ``@at:EPOCH`` = esse instante; ``@causa:RC[:idle]`` =
+    causa do exit code; ``@json:ARQ`` = conteúdo do JSON (retorno do script); números viram números;
     o resto, texto."""
     if raw == "@now":
         return now_iso()
+    if raw.startswith("@causa:"):
+        code, _, idle = raw[7:].partition(":")
+        return causa(int(code) if re.fullmatch(r"-?\d+", code) else None, idle=idle == "idle")
+    if raw.startswith("@json:"):
+        return read_result(raw[6:])
     if raw.startswith("@at:"):
         try:
             return dt.datetime.fromtimestamp(float(raw[4:])).astimezone().isoformat(timespec="seconds")
@@ -193,7 +321,7 @@ def write_status(status: dict, path: Optional[Path] = None) -> None:
     path = path or STATUS_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(status, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(mask(status), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -210,13 +338,14 @@ def cmd_status(args) -> int:
 
 # --- ping ---------------------------------------------------------------------
 
-def ping_url(base: str, event: str, exit_code: Optional[int], run_id: str = "") -> str:
+def ping_url(base: str, event: str, exit_code: Optional[int], run_id: str = "", reason: str = "") -> str:
     """healthchecks.io: <url>/start e <url>/<exit code>; com {evento}/{status}/{exit_code}, modelo.
 
     ``{run_id}`` vira o WORKER_RUN_ID da execução (ex.: ``?rid={run_id}`` no healthchecks.io junta o
-    início e o fim de cada execução). A query fica no fim, depois do /start ou /<exit code>.
+    início e o fim de cada execução) e ``{causa}`` a causa do fim (``ok``, ``tempo_esgotado``...; vazio
+    no início). A query fica no fim, depois do /start ou /<exit code>.
     """
-    base = base.replace("{run_id}", run_id)
+    base = base.replace("{run_id}", run_id).replace("{causa}", reason)
     if any(f"{{{key}}}" in base for key in ("evento", "status", "exit_code")):
         status = "down" if event == "fail" else "up"
         return (base.replace("{evento}", event).replace("{status}", status)
@@ -238,7 +367,8 @@ def cmd_ping(args) -> int:
 
     exit_code = args.exit_code
     event = "start" if args.event == "start" else ("ok" if exit_code == 0 else "fail")
-    url = ping_url(base, event, exit_code, os.getenv("WORKER_RUN_ID", ""))
+    reason = "" if args.event == "start" else causa(exit_code, idle=args.idle)
+    url = ping_url(base, event, exit_code, os.getenv("WORKER_RUN_ID", ""), reason)
     try:
         response = requests.get(url, timeout=PING_TIMEOUT)
         if response.status_code >= 400:
@@ -413,6 +543,7 @@ def build_report(exit_code: int, stopped: bool, mode: str, started_at: float, li
         "script": script_name(),
         "exit_code": exit_code,
         "motivo": reason,
+        "causa": causa(exit_code, stopped=stopped),
         "execucao_id": os.getenv("WORKER_RUN_ID", ""),
         "iteracao": int(os.environ["WORKER_ITERATION"]) if os.getenv("WORKER_ITERATION", "").isdigit() else None,
         "inicio": dt.datetime.fromtimestamp(started_at).astimezone().isoformat(timespec="seconds"),
@@ -422,9 +553,12 @@ def build_report(exit_code: int, stopped: bool, mode: str, started_at: float, li
         "linhas": len(tail),
         "log": "\n".join(tail),
     }
+    result = read_result()
+    if result is not None:
+        report["retorno"] = result
     if os.getenv("WORKER_STATUS") == "1":
         report["status"] = read_status()
-    return report
+    return mask(report)
 
 
 def full_log() -> bytes:
@@ -433,9 +567,13 @@ def full_log() -> bytes:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
             fh.seek(max(size - FULL_LOG_MAX, 0))
-            return fh.read()
+            data = fh.read()
     except OSError:
         return b""
+    secrets = secret_values()
+    if not secrets:
+        return data
+    return mask(data.decode("utf-8", errors="replace"), secrets).encode("utf-8")
 
 
 def cmd_post(args) -> int:
@@ -501,6 +639,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("ping", help="sinal de vida (PING_URL)")
     p.add_argument("event", choices=["start", "end"])
     p.add_argument("--exit-code", type=int, default=None)
+    p.add_argument("--idle", action="store_true", help="o script não tinha trabalho (WORKER_IDLE_EXIT_CODE)")
     p.set_defaults(func=cmd_ping)
 
     p = sub.add_parser("screens", help="telas do Xvfb para a falha")
