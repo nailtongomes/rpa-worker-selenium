@@ -314,6 +314,7 @@ erro, falha na partida ou `docker stop`. No loop, o POST também só acontece no
 - Sem anexos, o corpo é JSON:
   - `container`, `worker_id`, `imagem`, `modo` (`script`/`loop`/`standby`) e `script`;
   - `exit_code` e `motivo` (`concluido`, `falha` ou `parado`, no `docker stop`);
+  - `execucao_id` e `iteracao` da última execução (`WORKER_RUN_ID`, `WORKER_ITERATION`; vazios no standby);
   - `inicio`, `fim` e `duracao_s`;
   - `recursos`, o último resumo de CPU/memória;
   - `log`, as últimas `LOG_POST_LINES` (100) linhas, e `linhas`, quantas vieram;
@@ -376,6 +377,10 @@ Para outros serviços, a URL vira um modelo quando contém `{evento}` (`start`/`
 (`up`/`down`) ou `{exit_code}`. Por exemplo, no Uptime Kuma:
 `PING_URL=https://kuma.exemplo.com/api/push/<token>?status={status}&msg={evento}`.
 
+`{run_id}` vira o `WORKER_RUN_ID` da execução. No healthchecks.io,
+`PING_URL=https://hc-ping.com/<uuid>?rid={run_id}` junta o início e o fim de cada execução e mostra a duração
+(a query fica no fim: `.../start?rid=...`).
+
 Também aceita `PING_URL_FILE`. Falha no ping só gera aviso, e a URL não aparece no log.
 
 ### Ajuda humana pelo noVNC (`HANDOFF_URL`)
@@ -425,13 +430,70 @@ Com N workers parados, isso economiza CPU (Python e Chrome subindo à toa), trá
 seu servidor de tarefas. Use um código de 1 a 255 que não seja 124 nem 137, que são do timeout. Na execução
 única, o exit code chega ao container como está.
 
+### Prazo da execução e parada graciosa
+
+A cada execução o script recebe estas variáveis:
+
+| Variável | O que é |
+|---|---|
+| `WORKER_EXEC_STARTED_AT` | início desta execução (epoch, segundos) |
+| `WORKER_EXEC_DEADLINE` | quando o script recebe o SIGTERM (epoch); vazio = sem prazo conhecido |
+| `WORKER_ITERATION` | número da iteração do loop (1 fora dele) |
+| `WORKER_RUN_ID` | id único da execução (UUID): vai no `status.json`, no POST do fim e no ping (`{run_id}`) |
+
+De onde vem o prazo:
+
+- **Loop:** `WORKER_TIMEOUT` depois do início da iteração (contado antes do download do script). No prazo vem o
+  SIGTERM; `WORKER_KILL_AFTER` segundos depois, o SIGKILL.
+- **Standby:** `WORKER_TIMEOUT` depois de a tarefa começar; no prazo o script é morto.
+- **Execução única e comando direto:** a imagem não tem limite. Defina `WORKER_DEADLINE_SECS` com o limite do
+  orquestrador (ex.: o `timeout_secs` do shutup-and-run), contado da partida do container. Sem ele, fica vazio.
+
+Para sair antes do corte, use `/app/worker_time.py`:
+
+```python
+from worker_time import hora_de_parar, restante
+
+for processo in fila:
+    if hora_de_parar(margem=120):   # faltam 2 min ou menos; sem prazo, nunca
+        salvar_progresso()
+        sys.exit(75)                # com WORKER_IDLE_EXIT_CODE=75, não conta como falha
+    tratar(processo)
+```
+
+Em bash: `python /app/worker_time.py --margem 120 || exit 75` (imprime os segundos que faltam; sai com 1 quando é
+hora de parar).
+
+**`docker stop` com aviso ao script (`WORKER_STOP_GRACE`).** Por padrão (`0`), no `docker stop` o worker derruba
+Xvfb, PJeOffice, VNC e relay na hora, e o script não é avisado: perde a tela no meio de um clique e morre 10 s
+depois. Com `WORKER_STOP_GRACE=20`:
+
+1. o script recebe o SIGTERM primeiro, com tudo ainda de pé;
+2. o worker espera até 20 s o script terminar;
+3. só então derruba os serviços.
+
+O script trata o sinal como quiser (`signal.signal(signal.SIGTERM, ...)`: salvar, fechar o browser, sair). O
+Docker espera 10 s por padrão antes do SIGKILL: use `docker stop -t` ou `stop_grace_period` no compose maior que
+`WORKER_STOP_GRACE` (some `LOG_POST_TIMEOUT` se usar `LOG_POST_URL`). Vale para execução única, loop e standby.
+
+**Exit code do `docker stop` (`WORKER_STOP_EXIT_CODE`).** Por padrão um container parado sai com `0`, como se
+tivesse dado certo. Com `WORKER_STOP_EXIT_CODE=143` (o 128 + 15 do SIGTERM), o orquestrador vê que foi
+interrompido.
+
+### Reciclar o container do loop (`WORKER_MAX_ITERATIONS`, `WORKER_MAX_UPTIME`)
+
+Worker em loop por dias acumula memória (Chrome, Java) e arquivos. Com `WORKER_MAX_ITERATIONS=50` ou
+`WORKER_MAX_UPTIME=12h` (segundos, ou `30m`, `12h`, `2d`), o loop termina com exit `0` entre duas iterações,
+nunca no meio de uma, e a política de restart (`--restart=always` ou `unless-stopped`; `on-failure` não serve,
+porque o exit é 0) sobe um container novo. Com `WORKER_STATUS=1`, a fase fica `reciclando`. Desligado por padrão.
+
 ### Estado do worker (`WORKER_STATUS=1`)
 
 O worker grava `/app/logs/status.json` a cada mudança de fase, com:
 
-- `fase`: `iniciando`, `pronto`, `executando`, `esperando`, `standby` ou `encerrado`;
-- `desde`, a iteração e o início da execução atual;
-- `ultima`: exit code, resultado e duração;
+- `fase`: `iniciando`, `pronto`, `executando`, `esperando`, `standby`, `reciclando` ou `encerrado`;
+- `desde`, a iteração e a execução atual (início, `id` e `prazo`);
+- `ultima`: exit code, resultado, duração e `id`;
 - `contadores`: `ok`, `falha`, `tempo_esgotado` e `sem_trabalho`;
 - `proxima_em`;
 - `partida`: o tempo de partida de cada serviço ligado (Xvfb, OpenBox, PJeOffice, VNC, preflight).
@@ -462,6 +524,10 @@ antigo (aceitar o fallback via `requests`).
 | `WORKER_LOOP` | `0` | `1` = executa em loop infinito |
 | `WORKER_TIMEOUT` | `3600` | Timeout por iteração/tarefa (s) |
 | `WORKER_KILL_AFTER` | `30` | Loop: segundos entre o SIGTERM do timeout e o SIGKILL, para o script que não para sozinho |
+| `WORKER_DEADLINE_SECS` | — | Execução única/comando direto: prazo do script, contado da partida do container (ex.: o timeout do orquestrador). Vira `WORKER_EXEC_DEADLINE` |
+| `WORKER_STOP_GRACE` | `0` | `docker stop`: segundos que o script tem para terminar (recebe SIGTERM) antes de os serviços caírem; `0` = como sempre |
+| `WORKER_STOP_EXIT_CODE` | — (`0`) | Exit code do container parado por sinal (`docker stop`), ex.: `143` |
+| `WORKER_MAX_ITERATIONS` / `WORKER_MAX_UPTIME` | `0` / `0` | Loop: sai com exit 0 depois de N iterações / desse tempo (s, `12h`, `2d`), para o restart subir um container novo; `0` = nunca |
 | `WORKER_RESTART_DELAY` | `120` | Pausa entre iterações (s) |
 | `WORKER_IDLE_EXIT_CODE` / `WORKER_IDLE_MAX_DELAY` | — / `1800` | Loop: exit code que o script usa para "nada a fazer"; a espera dobra a cada rodada vazia até o máximo (s) |
 | `WORKER_STATUS` | `0` | `1` grava `/app/logs/status.json` (fase, contadores, última execução, partida dos serviços) |

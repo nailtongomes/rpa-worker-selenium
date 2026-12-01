@@ -60,6 +60,7 @@ def _requires(feature: str):
         ("/app/image_info.py", True),
         ("/app/worker_events.py", True),
         ("/app/handoff.py", True),
+        ("/app/worker_time.py", True),
         ("/app/browser_stability.py", True),
         ("/app/image_info.json", False),
         ("/app/requirements.txt", False),

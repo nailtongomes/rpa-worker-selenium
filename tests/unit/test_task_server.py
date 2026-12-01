@@ -260,3 +260,45 @@ class TestScriptCommand:
 
         monkeypatch.setenv("RESOURCE_SUMMARY", "0")
         assert task_server.script_command("/tmp/tarefa.py") == ["python", "/tmp/tarefa.py"]
+
+
+# --- prazo da execução e docker stop no standby ------------------------------------------------
+
+import re
+import signal
+import subprocess
+import sys
+
+import task_server
+
+
+def test_run_info_matches_the_loop():
+    info = task_server.run_info(600, started=1_700_000_000)
+    assert info["WORKER_EXEC_STARTED_AT"] == "1700000000" and info["WORKER_EXEC_DEADLINE"] == "1700000600"
+    assert info["WORKER_ITERATION"] == "1"
+    assert re.fullmatch(r"[0-9a-f-]{36}", info["WORKER_RUN_ID"])
+    assert task_server.run_info(600)["WORKER_RUN_ID"] != info["WORKER_RUN_ID"]
+    assert task_server.run_info(0, started=5)["WORKER_EXEC_DEADLINE"] == ""
+
+
+def test_sigterm_is_passed_on_to_the_running_script(monkeypatch, capsys):
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    monkeypatch.setattr(task_server, "current_proc", proc)
+    task_server.stop_requested.clear()
+    try:
+        task_server.handle_sigterm(signal.SIGTERM, None)
+        assert proc.wait(timeout=10) == -signal.SIGTERM
+        assert task_server.stop_requested.is_set()
+        assert "passed on to the script" in capsys.readouterr().out
+    finally:
+        task_server.stop_requested.clear()
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_sigterm_without_a_script_exits(monkeypatch):
+    monkeypatch.setattr(task_server, "current_proc", None)
+    exits = []
+    monkeypatch.setattr(task_server.os, "_exit", exits.append)
+    task_server.handle_sigterm(signal.SIGTERM, None)
+    assert exits == [143]
