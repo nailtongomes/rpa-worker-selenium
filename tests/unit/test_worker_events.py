@@ -112,6 +112,32 @@ def test_ping_url(base, event, code, expected):
     assert we.ping_url(base, event, code) == expected
 
 
+@pytest.mark.parametrize("base, event, code, expected", [
+    # healthchecks.io: ?rid= junta início e fim de cada execução; a query fica depois do /start
+    ("https://hc-ping.com/abc?rid={run_id}", "start", None, "https://hc-ping.com/abc/start?rid=R-1"),
+    ("https://hc-ping.com/abc/?rid={run_id}", "fail", 3, "https://hc-ping.com/abc/3?rid=R-1"),
+    ("https://x/p?state={evento}&run={run_id}", "ok", 0, "https://x/p?state=ok&run=R-1"),
+    ("https://hc-ping.com/abc?k=1", "start", None, "https://hc-ping.com/abc/start?k=1"),
+])
+def test_ping_url_with_run_id(base, event, code, expected):
+    assert we.ping_url(base, event, code, "R-1") == expected
+
+
+def test_ping_sends_the_run_id(clean_env, calls):
+    clean_env.setenv("PING_URL", "https://hc-ping.com/abc?rid={run_id}")
+    clean_env.setenv("WORKER_RUN_ID", "1b4e28ba-2fa1-11d2-883f-0016d3cca427")
+    we.main(["ping", "start"])
+    assert calls[0]["url"] == "https://hc-ping.com/abc/start?rid=1b4e28ba-2fa1-11d2-883f-0016d3cca427"
+
+
+@pytest.mark.parametrize("raw", ["@at:1700000000", "@at:1700000000.5"])
+def test_status_at_epoch(raw):
+    import datetime as dt
+    value = we.parse_value(raw)
+    assert dt.datetime.fromisoformat(value).timestamp() == 1700000000
+    assert we.parse_value("@at:x") == "@at:x"
+
+
 def test_ping_sends_start_and_end(clean_env, calls):
     clean_env.setenv("PING_URL", "https://hc-ping.com/abc")
     we.main(["ping", "start"])
@@ -198,6 +224,15 @@ def test_post_with_full_log_is_multipart(worker_log, calls, clean_env):
 def test_post_reports_docker_stop(worker_log, calls):
     we.main(["post", "--exit-code", "0", "--stopped"])
     assert calls[0]["json"]["motivo"] == "parado"
+
+
+@pytest.mark.parametrize("iteration, expected", [("4", 4), ("", None), ("x", None)])
+def test_post_reports_the_last_run(worker_log, calls, clean_env, iteration, expected):
+    clean_env.setenv("WORKER_RUN_ID", "R-9")
+    clean_env.setenv("WORKER_ITERATION", iteration)
+    we.main(["post", "--exit-code", "0"])
+    data = calls[0]["json"]
+    assert data["execucao_id"] == "R-9" and data["iteracao"] == expected
 
 
 def test_post_attaches_this_run_failure_screens(worker_log, calls, clean_env, tmp_path):

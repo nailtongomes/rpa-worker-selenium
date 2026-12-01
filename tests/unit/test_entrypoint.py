@@ -76,6 +76,12 @@ def test_entrypoint_shellcheck_errors():
         ("WORKER_IDLE_EXIT_CODE", ""),
         ("WORKER_IDLE_MAX_DELAY", "1800"),
         ("WORKER_STATUS", "0"),
+        # prazo e parada: sem as variáveis, tudo como sempre
+        ("WORKER_DEADLINE_SECS", ""),
+        ("WORKER_STOP_GRACE", "0"),
+        ("WORKER_STOP_EXIT_CODE", ""),
+        ("WORKER_MAX_ITERATIONS", "0"),
+        ("WORKER_MAX_UPTIME", "0"),
     ],
 )
 def test_entrypoint_env_defaults(entrypoint_text, var, default):
@@ -485,19 +491,20 @@ def test_loop_treats_idle_exit_as_no_work(entrypoint_text):
 
 def test_run_child_keeps_exit_code_and_stdin(tmp_path):
     for env in ({}, {"LOG_POST_URL": "http://x"}):
-        result = _run_function(tmp_path, ["log_post_enabled", "run_child"],
+        result = _run_function(tmp_path, ["log_post_enabled", "stop_grace", "run_child"],
                                "echo entrada | run_child bash -c 'cat; exit 7'; echo rc=$?", env=env)
         assert result.stdout.split() == ["entrada", "rc=7"], (env, result.stdout, result.stderr)
 
 
-@pytest.mark.parametrize("post, max_secs", [({"LOG_POST_URL": "http://x"}, 5), ({}, None)])
+@pytest.mark.parametrize("post, max_secs", [({"LOG_POST_URL": "http://x"}, 5), ({"WORKER_STOP_GRACE": "5"}, 5),
+                                            ({}, None)])
 def test_run_child_lets_sigterm_trap_run_with_log_post(tmp_path, post, max_secs):
     """Com LOG_POST_URL o trap do SIGTERM roda na hora (docker stop); sem ele, como sempre."""
     marker = tmp_path / "trapped"
     prelude = f"trap 'echo > {marker}; exit 0' TERM\n"
     text = ENTRYPOINT.read_text(encoding="utf-8")
     script = tmp_path / "t.sh"
-    funcs = "".join(f"{n}() {{\n{_function_body(text, n)}}}\n" for n in ["log_post_enabled", "run_child"])
+    funcs = "".join(f"{n}() {{\n{_function_body(text, n)}}}\n" for n in ["log_post_enabled", "stop_grace", "run_child"])
     script.write_text(prelude + funcs + "run_child sleep 3\n")
     began = time.monotonic()
     proc = subprocess.Popen(["bash", str(script)], env={"PATH": "/usr/bin:/bin", **post},
@@ -579,7 +586,8 @@ def test_after_execution_reports_result(tmp_path, rc, idle, ping_code, counter):
 def test_single_run_keeps_the_script_exit_code(tmp_path):
     prelude = ("before_execution() { :; }\nafter_execution() { echo \"after $1\"; }\n"
                "download_and_execute() { return 3; }\n")
-    result = _run_function(tmp_path, ["log_post_enabled", "run_child", "run_single"],
+    result = _run_function(tmp_path, ["log_post_enabled", "stop_grace", "run_child", "duration_secs", "new_run_id",
+                                       "single_run_deadline", "export_run_info", "run_single"],
                            "set -e; run_single; echo nunca", prelude=prelude)
     assert result.returncode == 3 and "after 3" in result.stdout and "nunca" not in result.stdout
 
@@ -587,3 +595,162 @@ def test_single_run_keeps_the_script_exit_code(tmp_path):
 def test_direct_command_still_uses_exec(entrypoint_text):
     main = _function_body(entrypoint_text, "main")
     assert '\n        exec "$@"\n' in main and "run_child exec" not in main
+
+
+# --- prazo da execução, parada graciosa, exit code do docker stop, reciclagem ------------------------
+
+@pytest.mark.parametrize("value, secs", [("3600", "3600"), ("90s", "90"), ("30m", "1800"), ("2h", "7200"),
+                                         ("1d", "86400"), ("", ""), ("1.5h", ""), ("x", ""), ("-5", "")])
+def test_duration_secs(tmp_path, value, secs):
+    result = _run_function(tmp_path, ["duration_secs"], f"duration_secs '{value}'")
+    assert result.stdout.strip() == secs
+
+
+@pytest.mark.parametrize("grace, expected", [("", "0"), ("0", "0"), ("15", "15"), ("08", "8"), ("x", "0"), ("-1", "0")])
+def test_stop_grace(tmp_path, grace, expected):
+    result = _run_function(tmp_path, ["stop_grace"], "stop_grace", env={"WORKER_STOP_GRACE": grace})
+    assert result.stdout.strip() == expected
+
+
+@pytest.mark.parametrize("code, expected", [("", "0"), ("143", "143"), ("0", "0"), ("255", "255"), ("256", "0"),
+                                            ("x", "0"), ("-1", "0")])
+def test_stop_exit_code(tmp_path, code, expected):
+    result = _run_function(tmp_path, ["stop_exit_code"], "stop_exit_code", env={"WORKER_STOP_EXIT_CODE": code})
+    assert result.stdout.strip() == expected
+
+
+@pytest.mark.parametrize("secs, expected", [("", ""), ("900", "1900"), ("15m", "1900"), ("0", ""), ("x", "")])
+def test_single_run_deadline_counts_from_container_start(tmp_path, secs, expected):
+    result = _run_function(tmp_path, ["duration_secs", "single_run_deadline"], "single_run_deadline",
+                           env={"WORKER_DEADLINE_SECS": secs, "WORKER_STARTED_AT": "1000"})
+    assert result.stdout.strip() == expected
+    assert ("ignored" in result.stderr) == (secs in ("0", "x"))
+
+
+@pytest.mark.parametrize("deadline", ["", "1700003600"])
+def test_export_run_info(tmp_path, deadline):
+    result = _run_function(
+        tmp_path, ["new_run_id", "export_run_info"],
+        f"export_run_info 3 1700000000 '{deadline}'; "
+        "env | grep -E '^WORKER_(ITERATION|EXEC_STARTED_AT|EXEC_DEADLINE|RUN_ID)=' | sort")
+    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if line.startswith("WORKER_"))
+    assert values["WORKER_ITERATION"] == "3" and values["WORKER_EXEC_STARTED_AT"] == "1700000000"
+    assert values["WORKER_EXEC_DEADLINE"] == deadline
+    assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", values["WORKER_RUN_ID"])
+    assert ("deadline" in result.stdout) == bool(deadline) and "(3600s" in result.stdout if deadline else True
+
+
+def test_every_run_exports_its_info(entrypoint_text):
+    """Loop: prazo = início + WORKER_TIMEOUT; execução única e comando direto: WORKER_DEADLINE_SECS."""
+    loop = _function_body(entrypoint_text, "execute_with_loop")
+    assert 'export_run_info "${iteration}" "$began" "$deadline"' in loop
+    assert loop.index("export_run_info") < loop.index("before_execution") < loop.index("run_child timeout")
+    assert 'deadline=$((began + timeout_secs))' in loop
+    single = _function_body(entrypoint_text, "run_single")
+    assert 'export_run_info 1 "$began" "$(single_run_deadline)"' in single
+    main = _function_body(entrypoint_text, "main")
+    assert main.index('export_run_info 1 "${WORKER_STARTED_AT}" "$(single_run_deadline)"') < main.index('exec "$@"')
+
+
+@pytest.mark.parametrize("max_iter, max_up, done, up, recycle", [
+    ("0", "0", 100, 10**6, False), ("3", "0", 2, 0, False), ("3", "0", 3, 0, True), ("x", "0", 9, 0, False),
+    ("0", "1h", 1, 3599, False), ("0", "1h", 1, 3600, True), ("0", "3600", 1, 4000, True), ("0", "x", 1, 10**6, False),
+])
+def test_recycle_reason(tmp_path, max_iter, max_up, done, up, recycle):
+    result = _run_function(tmp_path, ["duration_secs", "recycle_reason"], f"recycle_reason {done}",
+                           env={"WORKER_MAX_ITERATIONS": max_iter, "WORKER_MAX_UPTIME": max_up,
+                                "WORKER_STARTED_AT": str(int(time.time()) - up)})
+    assert bool(result.stdout.strip()) == recycle, result.stdout
+
+
+def test_loop_recycles_between_iterations(entrypoint_text):
+    loop = _function_body(entrypoint_text, "execute_with_loop")
+    recycle = loop.index('recycle="$(recycle_reason "${iteration}")"')
+    assert loop.index("cleanup_iteration") < recycle < loop.index("iteration=$((iteration + 1))")
+    assert "return 0" in loop[recycle:loop.index("iteration=$((iteration + 1))")]
+
+
+def test_sigterm_handler_tells_the_script_before_services_and_uses_stop_exit_code(entrypoint_text):
+    handler = _function_body(entrypoint_text, "handle_sigterm")
+    assert handler.index("stop_script_gracefully") < handler.index('kill -TERM "$XVFB_PID"')
+    assert handler.rstrip().endswith('exit "$(stop_exit_code)"')
+
+
+_STOP_FUNCS = ["log_post_enabled", "stop_grace", "stop_exit_code", "process_alive", "script_pids",
+               "stop_script_gracefully", "run_child", "handle_sigterm"]
+
+_CHILD = """import os, pathlib, signal, sys, time
+out = pathlib.Path(sys.argv[1])
+def on_term(*_):
+    service = os.environ["SERVICE_PID"]
+    alive = pathlib.Path(f"/proc/{service}").exists()
+    out.write_text(f"term servico_vivo={alive}")
+    time.sleep(0.5)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+time.sleep(float(sys.argv[2]))
+out.write_text("terminou sem sinal")
+"""
+
+
+@pytest.mark.parametrize("chain", ["direto", "funcao", "timeout_bash"])
+@pytest.mark.parametrize("grace, exit_code", [("5", "143"), ("0", "")])
+def test_docker_stop_tells_the_script_while_services_are_up(tmp_path, chain, grace, exit_code):
+    """WORKER_STOP_GRACE: o script recebe o SIGTERM com o "Xvfb" ainda vivo e o container sai com
+    WORKER_STOP_EXIT_CODE. Sem ele (0): o script não é avisado e o exit code é 0, como sempre."""
+    child = tmp_path / "child.py"
+    child.write_text(_CHILD)
+    marker = tmp_path / "marker"
+    text = ENTRYPOINT.read_text(encoding="utf-8")
+    funcs = "".join(f"{n}() {{\n{_function_body(text, n)}}}\n" for n in _STOP_FUNCS)
+    run = f"python3 {child} {marker} 4"
+    prelude, call = {
+        "direto": ("", f"run_child {run}"),
+        "funcao": (f"job() {{ {run}; echo depois; }}\n", "run_child job"),
+        "timeout_bash": ("", f"run_child timeout --kill-after=5 60 bash -c 'trap : TERM; {run}; true'"),
+    }[chain]
+    script = tmp_path / "t.sh"
+    script.write_text(
+        "log_timestamp() { echo '[t]'; }\n" + funcs + prelude +
+        "sleep 30 & XVFB_PID=$!\nexport SERVICE_PID=$XVFB_PID\n"
+        "CHILD_PID=''; FFMPEG_PID=''; STOPPED_BY_SIGNAL=0\n"
+        "trap handle_sigterm TERM\n" + call + "\necho fim-normal\n")
+    began = time.monotonic()
+    proc = subprocess.Popen(["bash", str(script)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            env={"PATH": "/usr/bin:/bin", "WORKER_STOP_GRACE": grace,
+                                 "WORKER_STOP_EXIT_CODE": exit_code}, start_new_session=True)
+    try:
+        time.sleep(1)
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=20)
+        elapsed = time.monotonic() - began
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if grace != "0":
+        assert marker.read_text() == "term servico_vivo=True", out
+        assert "Script stopped after" in out and "fim-normal" not in out, out
+        assert proc.returncode == 143 and elapsed < 3.5, (proc.returncode, elapsed, out)
+    else:
+        # como sempre: o trap só roda quando o script termina, e ninguém avisa o script
+        assert marker.read_text() == "terminou sem sinal", out
+        assert proc.returncode == 0 and "Asking the script" not in out, out
+
+
+def test_script_pids_skips_shells_and_the_resource_meter(tmp_path):
+    """Da árvore do filho, só o script: shells, timeout e o resource_usage.py ficam de fora."""
+    meter = tmp_path / "app" / "resource_usage.py"
+    meter.parent.mkdir()
+    meter.write_text("import subprocess, sys; sys.exit(subprocess.call(sys.argv[3:]))\n")
+    text = ENTRYPOINT.read_text(encoding="utf-8")
+    funcs = "".join(f"{n}() {{\n{_function_body(text, n)}}}\n" for n in ["script_pids"])
+    script = tmp_path / "t.sh"
+    # o caminho do medidor precisa terminar em /app/resource_usage.py run (como na imagem)
+    script.write_text(funcs + f"timeout 30 bash -c 'python3 {meter} run -- python3 -c \"import time; time.sleep(20)\"; true' &\n"
+                      "sleep 1.5\nfor pid in $(script_pids $!); do tr '\\0' ' ' < /proc/$pid/cmdline; echo; done\n"
+                      "kill %1\n")
+    result = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=30,
+                            env={"PATH": "/usr/bin:/bin"})
+    assert result.stdout.splitlines() == ['python3 -c import time; time.sleep(20) '], result

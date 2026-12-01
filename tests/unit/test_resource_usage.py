@@ -4,7 +4,12 @@ A medida no cgroup real do Docker roda no portão (cenário de limites do script
 
 import itertools
 import json
+import os
+import signal
+import subprocess
 import sys
+import time
+from pathlib import Path
 
 import pytest
 
@@ -121,6 +126,31 @@ def test_run_reports_signal_like_the_shell(fake_cgroup):
     rc = ru.main(["run", "--label", "morto", "--", sys.executable, "-c",
                   "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"])
     assert rc == 128 + 9
+
+
+@pytest.mark.parametrize("own_session, expected", [(True, "term"), (False, "sem sinal")])
+def test_run_passes_sigterm_on_only_as_session_leader(tmp_path, own_session, expected):
+    """Standby: o task_server.py manda o SIGTERM só para o medidor (líder da sessão), que repassa ao
+    script. Sob o entrypoint (não é líder), o sinal chega ao script por outro caminho."""
+    marker = tmp_path / "marker"
+    child = (f"import signal, sys, time, pathlib\n"
+             f"def on_term(*_):\n    pathlib.Path({str(marker)!r}).write_text('term'); sys.exit(0)\n"
+             f"signal.signal(signal.SIGTERM, on_term)\ntime.sleep(3)\n"
+             f"pathlib.Path({str(marker)!r}).write_text('sem sinal')\n")
+    app = Path(ru.__file__).resolve().parent
+    meter = subprocess.Popen([sys.executable, "-c",
+                              f"import sys; sys.path.insert(0, {str(app)!r}); import resource_usage as ru; "
+                              f"sys.exit(ru.main(['run', '--', sys.executable, '-c', {child!r}]))"],
+                             env={**os.environ, "RESOURCE_LOG": ""}, start_new_session=own_session,
+                             stdout=subprocess.DEVNULL)
+    try:
+        time.sleep(1)
+        meter.send_signal(signal.SIGTERM)
+        assert meter.wait(timeout=15) == 0
+    finally:
+        if meter.poll() is None:
+            meter.kill()
+    assert marker.read_text() == expected
 
 
 def test_run_missing_program(fake_cgroup, capsys):

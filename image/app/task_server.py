@@ -11,6 +11,10 @@ Environment Variables:
 - TASK_SERVER_PORT: Port to listen on (default: 8080)
 - TASK_AUTH_TOKEN: Optional Bearer token for authentication
 - WORKER_TIMEOUT: Timeout for script execution in seconds (default: 3600)
+- The script receives WORKER_EXEC_STARTED_AT / WORKER_EXEC_DEADLINE (epoch; the deadline is
+  WORKER_TIMEOUT after the task starts), WORKER_ITERATION=1 and WORKER_RUN_ID (see /app/worker_time.py)
+- SIGTERM (docker stop with WORKER_STOP_GRACE) is passed on to the running script; the server exits
+  when it ends
 - RESOURCE_SUMMARY: 1 (default) prints CPU/memory average and peaks after the script
   (/app/resource_usage.py)
 """
@@ -23,6 +27,7 @@ import subprocess
 import threading
 import time
 import pathlib
+import uuid
 from datetime import datetime
 from flask import Flask, request, jsonify
 from script_downloader import download_file, get_filename_from_url, mask_url
@@ -32,6 +37,9 @@ app = Flask(__name__)
 # Global state to track if a task is currently executing
 task_executing = False
 task_lock = threading.Lock()
+# The running script (for SIGTERM) and whether a stop was asked while it ran
+current_proc = None
+stop_requested = threading.Event()
 
 # Configuration from environment variables
 TASK_SERVER_PORT = int(os.getenv("TASK_SERVER_PORT", "8080"))
@@ -47,6 +55,33 @@ def script_command(destination):
     if os.getenv("RESOURCE_SUMMARY", "1") == "1" and RESOURCE_USAGE.is_file():
         return ["python", str(RESOURCE_USAGE), "run", "--label", pathlib.Path(destination).name, "--", *cmd]
     return cmd
+
+
+def run_info(timeout: int, started: int = None) -> dict:
+    """WORKER_* of this run, as the entrypoint sets them in the loop (see /app/worker_time.py)."""
+    started = int(time.time()) if started is None else started
+    return {
+        "WORKER_EXEC_STARTED_AT": str(started),
+        "WORKER_EXEC_DEADLINE": str(started + timeout) if timeout > 0 else "",
+        "WORKER_ITERATION": "1",
+        "WORKER_RUN_ID": str(uuid.uuid4()),
+    }
+
+
+def handle_sigterm(signum, _frame):
+    """docker stop: a running script gets the SIGTERM and the server exits when it ends;
+    with no script running, the server exits now."""
+    proc = current_proc
+    if proc is not None and proc.poll() is None:
+        stop_requested.set()
+        print(f"{log_timestamp()} 🛑 SIGTERM: passed on to the script; exiting when it ends", flush=True)
+        try:
+            proc.send_signal(signal.SIGTERM)
+        except OSError:
+            pass
+        return
+    sys.stdout.flush()
+    os._exit(128 + signum)
 
 
 def log_timestamp():
@@ -125,9 +160,12 @@ def download_and_execute_script(script_url, script_name, task_payload=None):
         script_name: Name of the script file
         task_payload: Optional payload to pass to the script
     """
-    global task_executing
+    global task_executing, current_proc
     
     try:
+        info = run_info(WORKER_TIMEOUT)
+        os.environ.update(info)
+        print(f"{log_timestamp()} ⏳ Run {info['WORKER_RUN_ID']}: deadline in {WORKER_TIMEOUT}s (WORKER_EXEC_DEADLINE)")
         print(f"{log_timestamp()} ⬇️  Downloading script from: {mask_url(script_url)}")
         
         # Download the script to /tmp
@@ -165,6 +203,7 @@ def download_and_execute_script(script_url, script_name, task_payload=None):
             text=True,
             start_new_session=True,
         )
+        current_proc = proc
         try:
             stdout, stderr = proc.communicate(timeout=WORKER_TIMEOUT)
 
@@ -204,8 +243,13 @@ def download_and_execute_script(script_url, script_name, task_payload=None):
         sys.exit(1)
     
     finally:
+        current_proc = None
         with task_lock:
             task_executing = False
+        if stop_requested.is_set():
+            print(f"{log_timestamp()} 🛑 Script ended after SIGTERM: stopping the server", flush=True)
+            sys.stdout.flush()
+            os._exit(0)
 
 
 @app.route('/health', methods=['GET'])
@@ -311,6 +355,7 @@ def receive_task():
 
 def main():
     """Start the Flask server."""
+    signal.signal(signal.SIGTERM, handle_sigterm)
     print(f"{log_timestamp()} 🚀 Starting Task Server in standby mode...")
     print(f"{log_timestamp()} 🌐 Listening on 0.0.0.0:{TASK_SERVER_PORT}")
     

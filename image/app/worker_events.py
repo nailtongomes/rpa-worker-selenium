@@ -129,9 +129,15 @@ def image_revision() -> dict:
 # --- status -------------------------------------------------------------------
 
 def parse_value(raw: str):
-    """``@now`` = agora; ``@in:N`` = daqui a N s; números viram números; o resto, texto."""
+    """``@now`` = agora; ``@in:N`` = daqui a N s; ``@at:EPOCH`` = esse instante; números viram números;
+    o resto, texto."""
     if raw == "@now":
         return now_iso()
+    if raw.startswith("@at:"):
+        try:
+            return dt.datetime.fromtimestamp(float(raw[4:])).astimezone().isoformat(timespec="seconds")
+        except (ValueError, OverflowError, OSError):
+            return raw
     if raw.startswith("@in:"):
         try:
             return now_iso(float(raw[4:]))
@@ -204,14 +210,21 @@ def cmd_status(args) -> int:
 
 # --- ping ---------------------------------------------------------------------
 
-def ping_url(base: str, event: str, exit_code: Optional[int]) -> str:
-    """healthchecks.io: <url>/start e <url>/<exit code>; com {evento}/{status}/{exit_code}, modelo."""
+def ping_url(base: str, event: str, exit_code: Optional[int], run_id: str = "") -> str:
+    """healthchecks.io: <url>/start e <url>/<exit code>; com {evento}/{status}/{exit_code}, modelo.
+
+    ``{run_id}`` vira o WORKER_RUN_ID da execução (ex.: ``?rid={run_id}`` no healthchecks.io junta o
+    início e o fim de cada execução). A query fica no fim, depois do /start ou /<exit code>.
+    """
+    base = base.replace("{run_id}", run_id)
     if any(f"{{{key}}}" in base for key in ("evento", "status", "exit_code")):
         status = "down" if event == "fail" else "up"
         return (base.replace("{evento}", event).replace("{status}", status)
                 .replace("{exit_code}", "" if exit_code is None else str(exit_code)))
-    base = base.rstrip("/")
-    return f"{base}/start" if event == "start" else f"{base}/{exit_code if exit_code is not None else 0}"
+    path, sep, query = base.partition("?")
+    path = path.rstrip("/")
+    path = f"{path}/start" if event == "start" else f"{path}/{exit_code if exit_code is not None else 0}"
+    return f"{path}{sep}{query}"
 
 
 def cmd_ping(args) -> int:
@@ -225,7 +238,7 @@ def cmd_ping(args) -> int:
 
     exit_code = args.exit_code
     event = "start" if args.event == "start" else ("ok" if exit_code == 0 else "fail")
-    url = ping_url(base, event, exit_code)
+    url = ping_url(base, event, exit_code, os.getenv("WORKER_RUN_ID", ""))
     try:
         response = requests.get(url, timeout=PING_TIMEOUT)
         if response.status_code >= 400:
@@ -400,6 +413,8 @@ def build_report(exit_code: int, stopped: bool, mode: str, started_at: float, li
         "script": script_name(),
         "exit_code": exit_code,
         "motivo": reason,
+        "execucao_id": os.getenv("WORKER_RUN_ID", ""),
+        "iteracao": int(os.environ["WORKER_ITERATION"]) if os.getenv("WORKER_ITERATION", "").isdigit() else None,
         "inicio": dt.datetime.fromtimestamp(started_at).astimezone().isoformat(timespec="seconds"),
         "fim": dt.datetime.fromtimestamp(ended).astimezone().isoformat(timespec="seconds"),
         "duracao_s": round(max(ended - started_at, 0), 1),

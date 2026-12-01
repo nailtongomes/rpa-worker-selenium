@@ -36,6 +36,22 @@ export WORKER_KILL_AFTER=${WORKER_KILL_AFTER:-30}
 # Loop mode: close browsers/drivers left behind by an iteration (0 keeps them)
 export WORKER_CLEANUP=${WORKER_CLEANUP:-1}
 
+# Each run tells the script when it started and when it will be stopped (WORKER_EXEC_STARTED_AT,
+# WORKER_EXEC_DEADLINE, epoch seconds; see /app/worker_time.py), plus WORKER_ITERATION and
+# WORKER_RUN_ID. Loop and standby: the deadline is WORKER_TIMEOUT after the run starts. Single run
+# or direct command: WORKER_DEADLINE_SECS after the container starts (e.g. the orchestrator's
+# timeout); empty = no deadline.
+export WORKER_DEADLINE_SECS=${WORKER_DEADLINE_SECS:-}
+# docker stop: seconds the script gets to finish (it receives SIGTERM) before the services (Xvfb,
+# PJeOffice...) go down. 0 = as always: services go down at once and the script is not told.
+export WORKER_STOP_GRACE=${WORKER_STOP_GRACE:-0}
+# Exit code of the container when it is stopped by a signal (docker stop); empty = 0, as always
+export WORKER_STOP_EXIT_CODE=${WORKER_STOP_EXIT_CODE:-}
+# Loop mode: end the container cleanly (exit 0) after this many iterations / this long (seconds,
+# or 30m, 12h, 2d), between iterations, so the restart policy starts a fresh one. 0 = never.
+export WORKER_MAX_ITERATIONS=${WORKER_MAX_ITERATIONS:-0}
+export WORKER_MAX_UPTIME=${WORKER_MAX_UPTIME:-0}
+
 # Run /app/preflight.py after the services start and stop the container if it fails
 # (off by default). PREFLIGHT_ARGS: extra options, e.g. "--browsers chrome --url https://...".
 export PREFLIGHT_ON_START=${PREFLIGHT_ON_START:-0}
@@ -320,6 +336,7 @@ setup_firefox_profile() {
 handle_sigterm() {
     STOPPED_BY_SIGNAL=1
     echo "$(log_timestamp) 🛑 Received shutdown signal, cleaning up..."
+    stop_script_gracefully || true
     [ -n "$SCREEN_WATCH_PID" ] && kill -TERM "$SCREEN_WATCH_PID" 2>/dev/null || true
     [ -n "$NOVNC_PID" ] && kill -TERM "$NOVNC_PID" 2>/dev/null || true
     [ -n "$VNC_PID" ] && kill -TERM "$VNC_PID" 2>/dev/null || true
@@ -333,8 +350,148 @@ handle_sigterm() {
     if [ -n "$FFMPEG_PID" ]; then
         sleep 2
     fi
-    
-    exit 0
+
+    exit "$(stop_exit_code)"
+}
+
+# --- Deadline and graceful stop -----------------------------------------------------------------
+
+# Seconds from "N", "Ns", "Nm", "Nh" or "Nd" (as `timeout` takes them); empty if it is not one
+duration_secs() {
+    local value="$1" number unit
+    [[ "$value" =~ ^([0-9]+)([smhd]?)$ ]] || return 0
+    number="${BASH_REMATCH[1]}"
+    unit="${BASH_REMATCH[2]}"
+    case "$unit" in
+        m) number=$((number * 60)) ;;
+        h) number=$((number * 3600)) ;;
+        d) number=$((number * 86400)) ;;
+    esac
+    echo "$number"
+}
+
+# WORKER_STOP_GRACE as a whole number of seconds (anything else: 0, the old behaviour)
+stop_grace() {
+    local grace="${WORKER_STOP_GRACE:-0}"
+    if [[ "$grace" =~ ^[0-9]+$ ]]; then
+        echo "$((10#${grace}))"
+    else
+        echo 0
+    fi
+}
+
+# Exit code after docker stop: WORKER_STOP_EXIT_CODE (0-255) or 0, as always
+stop_exit_code() {
+    local code="${WORKER_STOP_EXIT_CODE:-}"
+    if [[ "$code" =~ ^[0-9]{1,3}$ ]] && [ "$code" -le 255 ]; then
+        echo "$((10#${code}))"
+    else
+        echo 0
+    fi
+}
+
+# A fresh id for each run (UUID, as healthchecks.io takes it in ?rid=)
+new_run_id() {
+    cat /proc/sys/kernel/random/uuid 2>/dev/null || python -c 'import uuid; print(uuid.uuid4())'
+}
+
+# Single run or direct command: WORKER_STARTED_AT + WORKER_DEADLINE_SECS, or empty
+single_run_deadline() {
+    local secs
+    [ -n "${WORKER_DEADLINE_SECS}" ] || return 0
+    secs="$(duration_secs "${WORKER_DEADLINE_SECS}")"
+    if [ -z "$secs" ] || [ "$secs" -eq 0 ]; then
+        echo "$(log_timestamp) ⚠️  WORKER_DEADLINE_SECS=${WORKER_DEADLINE_SECS} ignored (use seconds, or 30m, 2h)" >&2
+        return 0
+    fi
+    echo $(( ${WORKER_STARTED_AT:-$(date +%s)} + secs ))
+}
+
+# What the script can read about this run: $1 = iteration, $2 = start (epoch), $3 = deadline or empty
+export_run_info() {
+    export WORKER_ITERATION="$1" WORKER_EXEC_STARTED_AT="$2" WORKER_EXEC_DEADLINE="${3:-}" WORKER_RUN_ID
+    WORKER_RUN_ID="$(new_run_id)"
+    if [ -n "${WORKER_EXEC_DEADLINE}" ]; then
+        echo "$(log_timestamp) ⏳ Run ${WORKER_RUN_ID}: deadline $(date -d "@${WORKER_EXEC_DEADLINE}" '+%Y-%m-%d %H:%M:%S') ($(( WORKER_EXEC_DEADLINE - $2 ))s, WORKER_EXEC_DEADLINE)"
+    fi
+}
+
+# Alive and not a zombie
+process_alive() {
+    local stat
+    stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
+    stat="${stat##*) }"
+    [ "${stat:0:1}" != "Z" ]
+}
+
+# Processes to tell when the container stops: under $1, the first one of each branch that is not a
+# shell, `timeout` or the resource meter (which does not pass signals on under the entrypoint), i.e.
+# the script itself. Browsers and drivers below it are left for the script to close.
+script_pids() {
+    local queue=("$1") pid comm cmdline stat line rest
+    while [ "${#queue[@]}" -gt 0 ]; do
+        pid="${queue[0]}"
+        queue=("${queue[@]:1}")
+        comm="$(cat "/proc/${pid}/comm" 2>/dev/null)" || continue
+        cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null)"
+        case "$comm" in
+            bash|sh|timeout|*.sh) ;;
+            *)
+                if [[ "$cmdline" != *"/app/resource_usage.py run "* ]]; then
+                    echo "$pid"
+                    continue
+                fi
+                ;;
+        esac
+        for stat in /proc/[0-9]*/stat; do
+            line="$(cat "$stat" 2>/dev/null)" || continue
+            rest="${line##*) }"
+            read -r _ rest _ <<< "$rest"
+            if [ "$rest" = "$pid" ]; then
+                line="${stat#/proc/}"
+                queue+=("${line%/stat}")
+            fi
+        done
+    done
+}
+
+# docker stop with WORKER_STOP_GRACE: SIGTERM to the script, then up to WORKER_STOP_GRACE seconds
+# for it to finish while the display, PJeOffice and the relay are still up
+stop_script_gracefully() {
+    local grace tenths=0 pid pids
+    grace="$(stop_grace)"
+    [ "$grace" -gt 0 ] && [ -n "$CHILD_PID" ] && process_alive "$CHILD_PID" || return 0
+    pids="$(script_pids "$CHILD_PID" || true)"
+    echo "$(log_timestamp) ⏳ Asking the script to stop (SIGTERM), up to ${grace}s before the services go down..."
+    for pid in $pids; do
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    while process_alive "$CHILD_PID" && [ "$tenths" -lt $((grace * 10)) ]; do
+        sleep 0.1
+        tenths=$((tenths + 1))
+    done
+    if process_alive "$CHILD_PID"; then
+        echo "$(log_timestamp) ⚠️  The script did not stop within ${grace}s: stopping the services anyway"
+    else
+        echo "$(log_timestamp) ✅ Script stopped after $((tenths / 10)).$((tenths % 10))s"
+    fi
+}
+
+# Loop: time to hand over to a fresh container? $1 = iterations done
+recycle_reason() {
+    local max_uptime up
+    if [[ "${WORKER_MAX_ITERATIONS}" =~ ^[0-9]+$ ]] && [ "${WORKER_MAX_ITERATIONS}" -gt 0 ] \
+        && [ "$1" -ge "${WORKER_MAX_ITERATIONS}" ]; then
+        echo "$1 iterations (WORKER_MAX_ITERATIONS=${WORKER_MAX_ITERATIONS})"
+        return 0
+    fi
+    max_uptime="$(duration_secs "${WORKER_MAX_UPTIME}")"
+    if [ -n "$max_uptime" ] && [ "$max_uptime" -gt 0 ]; then
+        up=$(( $(date +%s) - ${WORKER_STARTED_AT:-$(date +%s)} ))
+        if [ "$up" -ge "$max_uptime" ]; then
+            echo "${up}s running (WORKER_MAX_UPTIME=${WORKER_MAX_UPTIME})"
+        fi
+    fi
 }
 
 trap handle_sigterm SIGTERM SIGINT
@@ -360,11 +517,12 @@ capture_output() {
     exec > >(trap '' INT TERM; exec tee -a "${WORKER_LOG}") 2> >(trap '' INT TERM; exec tee -a "${WORKER_LOG}" >&2)
 }
 
-# Runs "$@" and returns its exit code. With LOG_POST_URL, "$@" runs in the background and the shell
-# waits with `wait`: bash only runs the SIGTERM trap after a foreground command ends, which on
-# `docker stop` is too late (everything is killed 10 s later) for the POST at the end.
+# Runs "$@" and returns its exit code. With LOG_POST_URL or WORKER_STOP_GRACE, "$@" runs in the
+# background and the shell waits with `wait`: bash only runs the SIGTERM trap after a foreground
+# command ends, which on `docker stop` is too late (everything is killed 10 s later) for the POST at
+# the end and for telling the script to stop.
 run_child() {
-    if ! log_post_enabled; then
+    if ! log_post_enabled && [ "$(stop_grace)" -eq 0 ]; then
         "$@"
         return $?
     fi
@@ -418,7 +576,11 @@ screen_watch_stop() {
 
 # Before each run of the script (single run or loop iteration)
 before_execution() {
-    worker_status fase=executando "iteracao=$1" execucao.inicio=@now
+    local prazo=()
+    if [ -n "${WORKER_EXEC_DEADLINE:-}" ]; then
+        prazo=("execucao.prazo=@at:${WORKER_EXEC_DEADLINE}")
+    fi
+    worker_status fase=executando "iteracao=$1" execucao.inicio=@now "execucao.id=${WORKER_RUN_ID:-}" "${prazo[@]}"
     worker_ping start
     screen_watch_start
 }
@@ -440,7 +602,7 @@ after_execution() {
         worker_ping end "$rc"
     fi
     worker_status "ultima.exit_code=${rc}" "ultima.resultado=${result}" "ultima.duracao_s=${duration}" \
-        ultima.fim=@now "+contadores.${result}" "~execucao"
+        ultima.fim=@now "ultima.id=${WORKER_RUN_ID:-}" "+contadores.${result}" "~execucao"
 }
 
 # EXIT trap: final status and, with LOG_POST_URL, the POST with the log (within LOG_POST_TIMEOUT)
@@ -1029,6 +1191,9 @@ execute_with_loop() {
     elif [ -n "$idle_code" ]; then
         echo "$(log_timestamp) 💤 Exit code ${idle_code} means \"nothing to do\": waits double up to ${WORKER_IDLE_MAX_DELAY}s"
     fi
+    if [ -n "${WORKER_DEADLINE_SECS}" ]; then
+        echo "$(log_timestamp) ℹ️  WORKER_DEADLINE_SECS does not apply to the loop: each iteration's deadline is WORKER_TIMEOUT"
+    fi
 
     while true; do
         echo ""
@@ -1041,8 +1206,13 @@ execute_with_loop() {
         fi
 
         echo "$(log_timestamp) 🚀 Starting iteration #${iteration}..."
-        local began exit_code=0 idle=""
+        local began exit_code=0 idle="" deadline="" timeout_secs recycle
         began=$(date +%s)
+        timeout_secs="$(duration_secs "${WORKER_TIMEOUT}")"
+        if [ -n "$timeout_secs" ]; then
+            deadline=$((began + timeout_secs))
+        fi
+        export_run_info "${iteration}" "$began" "$deadline"
         before_execution "${iteration}"
 
         # Execute script with timeout: SIGTERM to the whole iteration at WORKER_TIMEOUT,
@@ -1065,6 +1235,13 @@ execute_with_loop() {
         after_execution "$exit_code" "$began" "$idle"
         cleanup_iteration
         rotate_logs
+
+        recycle="$(recycle_reason "${iteration}")"
+        if [ -n "$recycle" ]; then
+            echo "$(log_timestamp) ♻️  Ending the container after ${recycle}: the restart policy starts a fresh one"
+            worker_status fase=reciclando
+            return 0
+        fi
 
         iteration=$((iteration + 1))
 
@@ -1116,6 +1293,7 @@ timed_start() {
 run_single() {
     local began exit_code=0
     began=$(date +%s)
+    export_run_info 1 "$began" "$(single_run_deadline)"
     before_execution 1
     run_child download_and_execute || exit_code=$?
     after_execution "$exit_code" "$began"
@@ -1182,6 +1360,7 @@ main() {
             echo "$(log_timestamp) ⚠️  LOG_POST_URL does not apply to a direct command (it replaces the entrypoint): nothing is sent at the end"
         fi
         echo "$(log_timestamp) ▶️  Executing command: $*"
+        export_run_info 1 "${WORKER_STARTED_AT}" "$(single_run_deadline)"
         exec "$@"
     fi
 }

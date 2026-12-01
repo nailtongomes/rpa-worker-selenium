@@ -573,9 +573,11 @@ def run(cmd: list, label: str, interval: float) -> int:
             sampler = None
 
     # Sob o entrypoint, sinais de parada (timeout do loop, Ctrl+C) chegam ao grupo de processos
-    # inteiro, script incluído: aqui só esperamos ele terminar para escrever o resumo. Como PID 1
-    # (`docker run imagem python /app/resource_usage.py run -- ...`), repassamos ao script.
-    forward = os.getpid() == 1
+    # inteiro, script incluído, e o WORKER_STOP_GRACE sinaliza o script direto: aqui só esperamos ele
+    # terminar para escrever o resumo. Como PID 1 (`docker run imagem python /app/resource_usage.py
+    # run -- ...`) ou líder da própria sessão (standby: o task_server.py manda o SIGTERM só para nós),
+    # repassamos ao script.
+    forward = os.getpid() == 1 or os.getsid(0) == os.getpid()
     try:
         proc = subprocess.Popen(cmd)
     except OSError as exc:

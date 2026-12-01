@@ -557,6 +557,70 @@ PY
     return "$ok"
 }
 
+scenario_deadline_and_recycle() {
+    # WORKER_LOOP=1 + WORKER_MAX_ITERATIONS=2: cada iteração recebe WORKER_ITERATION, um WORKER_RUN_ID novo e o
+    # prazo (início + WORKER_TIMEOUT=10m); depois da 2ª o container sai sozinho com exit 0 (reciclagem)
+    local log="$RESULTS/logs/deadline-recycle.log" rc ok=0
+    run_in_image -e SCRIPT_URL="$FIXTURE_URL/job_deadline.py" -e WORKER_LOOP=1 -e WORKER_TIMEOUT=10m \
+        -e WORKER_MAX_ITERATIONS=2 -e WORKER_RESTART_DELAY=1 -e RESOURCE_SUMMARY=0 \
+        --entrypoint bash "$IMAGE" -c "$WITH_FIXTURES" _ > "$log" 2>&1
+    rc=$?
+    grep -E "JOB-DEADLINE|♻️|⏳" "$log"
+    [ "$rc" -eq 0 ] || { echo "o container devia sair com 0 depois de 2 iterações (saiu com $rc)"; ok=1; }
+    grep -q "♻️  Ending the container after 2 iterations" "$log" || { echo "reciclagem não aconteceu"; ok=1; }
+    python3 - "$log" <<'PY' || ok=1
+import re, sys
+runs = [dict(kv.split("=", 1) for kv in line.split("JOB-DEADLINE ", 1)[1].split())
+        for line in open(sys.argv[1], encoding="utf-8") if "JOB-DEADLINE " in line]
+assert [r["iteracao"] for r in runs] == ["1", "2"], runs
+assert len({r["id"] for r in runs}) == 2 and all(re.fullmatch(r"[0-9a-f-]{36}", r["id"]) for r in runs), runs
+for r in runs:
+    assert int(r["prazo"]) - int(r["inicio"]) == 600, r
+    assert 560 <= int(r["restante"]) <= 600, r
+print("prazo = início + 600 s nas 2 iterações; ids:", [r["id"][:8] for r in runs])
+PY
+    return "$ok"
+}
+
+scenario_graceful_stop() {
+    # Execução única com WORKER_STOP_GRACE=8 e WORKER_STOP_EXIT_CODE=143: no docker stop o script recebe o
+    # SIGTERM com o Xvfb ainda de pé, termina sozinho (passando pelo resource_usage.py) e o container sai com
+    # 143. O prazo da execução única é a partida do container + WORKER_DEADLINE_SECS (15m).
+    local name="rpa-test-graceful-$$" log="$RESULTS/logs/graceful-stop.log" ok=0 rc began elapsed
+    docker rm -f "$name" >/dev/null 2>&1
+    docker run -d --name "$name" -v "$REPO:/repo:ro" "${EXTRA_ARGS[@]}" \
+        -e SCRIPT_URL="$FIXTURE_URL/job_deadline.py" -e JOB_MODE=longo -e USE_XVFB=1 \
+        -e WORKER_STOP_GRACE=8 -e WORKER_STOP_EXIT_CODE=143 -e WORKER_DEADLINE_SECS=15m \
+        --entrypoint bash "$IMAGE" -c "$WITH_FIXTURES" _ >/dev/null || return 1
+    for _ in $(seq 1 60); do
+        docker logs "$name" 2>&1 | grep -q "JOB-LONGO trabalhando" && break
+        sleep 1
+    done
+    began=$(date +%s)
+    docker stop -t 20 "$name" >/dev/null
+    elapsed=$(( $(date +%s) - began ))
+    rc="$(docker inspect -f '{{.State.ExitCode}}' "$name")"
+    docker logs "$name" > "$log" 2>&1
+    docker rm -f "$name" >/dev/null 2>&1
+    grep -E "JOB-|⏳|Script stopped|📊 Recursos" "$log"
+    echo "docker stop levou ${elapsed}s; exit code ${rc}"
+    [ "$rc" = "143" ] || { echo "exit code devia ser 143 (WORKER_STOP_EXIT_CODE)"; ok=1; }
+    grep -q "JOB-GRACEFUL salvando progresso, tela=ok" "$log" || { echo "o script não recebeu o SIGTERM com o display de pé"; ok=1; }
+    grep -q "JOB-GRACEFUL salvo" "$log" || { echo "o script não terminou de salvar"; ok=1; }
+    grep -q "✅ Script stopped after" "$log" || { echo "o entrypoint não esperou o script"; ok=1; }
+    grep -q "📊 Recursos de job_deadline.py (exit 0" "$log" || { echo "o medidor não viu o script sair com 0"; ok=1; }
+    [ "$elapsed" -le 15 ] || { echo "docker stop demorou demais (${elapsed}s)"; ok=1; }
+    python3 - "$log" <<'PY' || ok=1
+import sys
+line = next(l for l in open(sys.argv[1], encoding="utf-8") if "JOB-DEADLINE " in l)
+r = dict(kv.split("=", 1) for kv in line.split("JOB-DEADLINE ", 1)[1].split())
+gap = int(r["prazo"]) - int(r["inicio"])
+assert r["iteracao"] == "1" and 840 <= gap <= 900, r  # 15 min desde a partida do container
+print("prazo da execução única:", gap, "s depois do início do script")
+PY
+    return "$ok"
+}
+
 scenario_single_run_ok() {
     local log="$RESULTS/logs/single-run-ok.log" rc
     run_in_image -e SCRIPT_URL="$FIXTURE_URL/job_ok.py" -e HELPER_URLS="$FIXTURE_URL/helper_mod.py" \
@@ -765,6 +829,8 @@ SCENARIOS=(
     "SCRIPT_SHA256 - hash certo roda, errado não roda nem tenta de novo:scenario_script_sha256"
     "fim do container - POST do log com telas da falha, ping e status.json:scenario_end_of_container_report"
     "loop sem trabalho (WORKER_IDLE_EXIT_CODE) - espera dobra e docker stop envia o log:scenario_loop_idle_and_stop"
+    "prazo da execução (WORKER_EXEC_DEADLINE, WORKER_RUN_ID) e reciclagem do loop (WORKER_MAX_ITERATIONS):scenario_deadline_and_recycle"
+    "docker stop com WORKER_STOP_GRACE - script avisado com o display de pé, exit WORKER_STOP_EXIT_CODE:scenario_graceful_stop"
     "execução única com SCRIPT_URL:scenario_single_run_ok"
     "falha do script propaga exit code:scenario_single_run_failure_propagates"
     "limites do container - avisos do preflight e resumo de recursos (shm 64 MB, 1 GB, 0,5 CPU):scenario_limits_and_resources"
