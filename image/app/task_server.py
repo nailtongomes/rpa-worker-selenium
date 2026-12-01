@@ -84,6 +84,16 @@ def handle_sigterm(signum, _frame):
     os._exit(128 + signum)
 
 
+def end_server(code: int) -> None:
+    """Ends the whole server process (the container then restarts clean, with a restart policy).
+
+    The task runs in a thread, where ``sys.exit`` only ends that thread and the server would keep
+    running with the memory of the previous task: ``os._exit`` ends the process."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 def log_timestamp():
     """Return formatted timestamp for logging."""
     return f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]"
@@ -230,7 +240,7 @@ def download_and_execute_script(script_url, script_name, task_payload=None):
         
         # Exit with code 0 to trigger container restart (if restart policy is set)
         # The container orchestrator (Docker, Kubernetes) will restart the container
-        sys.exit(0)
+        end_server(0)
         
     except Exception as e:
         print(f"{log_timestamp()} ❌ Error executing script: {e}")
@@ -240,7 +250,7 @@ def download_and_execute_script(script_url, script_name, task_payload=None):
         # Still trigger restart even on error to clear memory
         print(f"{log_timestamp()} 🔄 Triggering container restart after error...")
         time.sleep(2)
-        sys.exit(1)
+        end_server(1)
     
     finally:
         current_proc = None
@@ -248,8 +258,7 @@ def download_and_execute_script(script_url, script_name, task_payload=None):
             task_executing = False
         if stop_requested.is_set():
             print(f"{log_timestamp()} 🛑 Script ended after SIGTERM: stopping the server", flush=True)
-            sys.stdout.flush()
-            os._exit(0)
+            end_server(0)
 
 
 @app.route('/health', methods=['GET'])

@@ -302,3 +302,60 @@ def test_sigterm_without_a_script_exits(monkeypatch):
     monkeypatch.setattr(task_server.os, "_exit", exits.append)
     task_server.handle_sigterm(signal.SIGTERM, None)
     assert exits == [143]
+
+
+# --- uma tarefa por container: o servidor sai depois da tarefa ---------------------------------
+
+_SERVER_AFTER_TASK = """
+import sys, threading, time
+sys.path.insert(0, {app!r})
+import task_server
+
+def fake_download(url, destination):
+    with open(destination, "w") as f:
+        f.write({script!r})
+    return True
+
+task_server.download_file = fake_download
+task_server.time.sleep = lambda _s: None
+# como o /task faz: a tarefa roda numa thread, o servidor (aqui, o sleep) continua na principal
+threading.Thread(target=task_server.download_and_execute_script,
+                 args=("https://x/{name}", "{name}"), daemon=True).start()
+threading.Event().wait(30)
+print("SERVIDOR-CONTINUOU")
+"""
+
+
+@pytest.mark.parametrize("script, code", [("print('TAREFA-OK')", 0), ("raise SystemExit(3)", 0)])
+def test_server_process_ends_after_the_task(tmp_path, script, code):
+    """Antes, o sys.exit() rodava na thread da tarefa: só a thread acabava e o container não reiniciava."""
+    import pathlib
+    app = str(pathlib.Path(task_server.__file__).resolve().parent)
+    name = f"tarefa_{tmp_path.name}.py"
+    child = _SERVER_AFTER_TASK.format(app=app, script=script, name=name)
+    try:
+        result = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=25,
+                                env={**os.environ, "RESOURCE_SUMMARY": "0", "WORKER_TIMEOUT": "20"})
+    finally:
+        pathlib.Path("/tmp", name).unlink(missing_ok=True)
+    assert result.returncode == code, result.stdout + result.stderr
+    assert "Triggering container restart" in result.stdout and "SERVIDOR-CONTINUOU" not in result.stdout
+    assert ("TAREFA-OK" in result.stdout) == (script.startswith("print"))
+
+
+def test_server_ends_with_1_when_the_task_breaks(monkeypatch):
+    def broken_download(url, destination):
+        raise RuntimeError("quebrou")
+
+    exits = []
+
+    def fake_exit(code):
+        exits.append(code)
+        raise SystemExit(code)
+
+    monkeypatch.setattr(task_server, "download_file", broken_download)
+    monkeypatch.setattr(task_server.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(task_server.os, "_exit", fake_exit)
+    with pytest.raises(SystemExit):
+        task_server.download_and_execute_script("https://x/a.py", "a.py")
+    assert exits == [1] and task_server.task_executing is False
