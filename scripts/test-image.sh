@@ -582,6 +582,74 @@ PY
     return "$ok"
 }
 
+scenario_env_json() {
+    # 1) WORKER_ENV_JSON (base64) + WORKER_ENV_URL (baixada na partida): o docker run vence no modo preencher
+    #    (USE_XVFB=0 fica), a URL liga o que a partida já tinha passado (LOG_POST_URL, WORKER_STATUS) e traz o
+    #    SCRIPT_URL. O script imprime um segredo e grava o retorno: no POST e no status.json o segredo vira ***,
+    #    com causa e retorno. 2) JSON inválido e URL 404: o container sai com 78 sem rodar nada.
+    local log="$RESULTS/logs/env-json.log" got="$RESULTS/env-json.jsonl" envdir="$RESULTS/env" rc ok=0 inline
+    rm -rf "$got" "$envdir"
+    mkdir -p "$envdir"
+    cat > "$envdir/vars.json" <<JSON
+{"SCRIPT_URL": "${FIXTURE_URL}/job_env.py", "USE_XVFB": true, "LOTE": 7,
+ "LOG_POST_URL": "http://127.0.0.1:${RECEIVER_PORT}/hook/SEGREDO-HOOK", "WORKER_STATUS": true, "JOB_EXIT": 3}
+JSON
+    inline="$(printf '%s' '{"CLIENTE_SENHA": "SENHA-DO-CLIENTE-123", "NOTA": "a\nb", "WORKER_DEADLINE_SECS": "15m"}' | base64 -w0)"
+    run_in_image -e USE_XVFB=0 -e WORKER_ENV_JSON="$inline" -e RESOURCE_SUMMARY=0 \
+        -e WORKER_ENV_URL="http://127.0.0.1:8767/vars.json?token=SEGREDO-ENV" \
+        --entrypoint bash "$IMAGE" -c "python3 -m http.server 8767 -d /results/env >/dev/null 2>&1 & \
+$(with_receiver /results/env-json.jsonl)" _ > "$log" 2>&1
+    rc=$?
+    grep -E "JOB-ENV|🧩|📤" "$log"
+    [ "$rc" -eq 3 ] || { echo "exit code do container: $rc (esperado 3, o JOB_EXIT da URL)"; ok=1; }
+    grep -q "JOB-ENV xvfb=0 lote=7 nota=a|b prazo=sim json_no_ambiente=nao" "$log" \
+        || { echo "variáveis erradas no script (preencher: docker run > JSON > URL)"; ok=1; }
+    if grep -q "SEGREDO-ENV\|SEGREDO-HOOK" "$log"; then echo "URL com token apareceu no log"; ok=1; fi
+    python3 - "$got" <<'PY' || ok=1
+import json, sys
+entries = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")]
+(post,) = [e for e in entries if e["caminho"].startswith("/hook/")]
+raw = json.dumps(post)
+assert "SENHA-DO-CLIENTE-123" not in raw, "segredo no POST"
+data = post["json"]
+assert data["exit_code"] == 3 and data["causa"] == "falha" and data["modo"] == "script", data
+assert data["retorno"] == {"processos": 3, "lote": "7", "obs": "senha usada: ***"}, data["retorno"]
+assert "entrando no portal com a senha ***" in data["log"], data["log"][-400:]
+ultima = data["status"]["ultima"]
+assert ultima["causa"] == "falha" and ultima["retorno"]["processos"] == 3, ultima
+print("POST: causa", data["causa"], "| retorno", data["retorno"], "| status.ultima.causa", ultima["causa"])
+PY
+    local bad
+    bad="$(run_in_image -e WORKER_ENV_JSON='{"USE_XVFB": "talvez", "SCRIPT_URL": "http://x/y.py"}' "$IMAGE" 2>&1)"
+    rc=$?
+    echo "$bad" | grep -E "❌" | head -2
+    [ "$rc" -eq 78 ] || { echo "JSON inválido: exit $rc (esperado 78)"; ok=1; }
+    echo "$bad" | grep -q "Starting RPA Worker" && { echo "JSON inválido: o worker não devia começar"; ok=1; }
+    bad="$(run_in_image -e WORKER_ENV_URL="http://127.0.0.1:9/nada.json" -e WORKER_ENV_TIMEOUT=2 "$IMAGE" 2>&1)"
+    rc=$?
+    echo "$bad" | grep -E "❌" | head -2
+    [ "$rc" -eq 78 ] || { echo "URL fora do ar: exit $rc (esperado 78)"; ok=1; }
+    return "$ok"
+}
+
+scenario_deadline_enforce() {
+    # Execução única com WORKER_DEADLINE_ENFORCE=1 e WORKER_DEADLINE_SECS=20: a própria imagem manda o SIGTERM no
+    # prazo (contado da partida), o script salva e sai, e o container sai com 124 (como o timeout do loop)
+    local log="$RESULTS/logs/deadline-enforce.log" rc ok=0 began elapsed
+    began=$(date +%s)
+    run_in_image -e SCRIPT_URL="$FIXTURE_URL/job_deadline.py" -e JOB_MODE=longo -e USE_XVFB=1 \
+        -e WORKER_DEADLINE_ENFORCE=1 -e WORKER_DEADLINE_SECS=20 -e WORKER_STATUS=1 \
+        --entrypoint bash "$IMAGE" -c "$WITH_FIXTURES" _ > "$log" 2>&1
+    rc=$?
+    elapsed=$(( $(date +%s) - began ))
+    grep -E "JOB-|⏱️|⏳" "$log"
+    [ "$rc" -eq 124 ] || { echo "exit code: $rc (esperado 124)"; ok=1; }
+    grep -q "JOB-GRACEFUL salvo" "$log" || { echo "o script não recebeu o SIGTERM no prazo"; ok=1; }
+    grep -q "Deadline reached (WORKER_DEADLINE_SECS=20)" "$log" || { echo "aviso do prazo ausente"; ok=1; }
+    [ "$elapsed" -lt 60 ] || { echo "demorou ${elapsed}s (prazo de 20 s)"; ok=1; }
+    return "$ok"
+}
+
 scenario_graceful_stop() {
     # Execução única com WORKER_STOP_GRACE=8 e WORKER_STOP_EXIT_CODE=143: no docker stop o script recebe o
     # SIGTERM com o Xvfb ainda de pé, termina sozinho (passando pelo resource_usage.py) e o container sai com
@@ -867,6 +935,8 @@ SCENARIOS=(
     "fim do container - POST do log com telas da falha, ping e status.json:scenario_end_of_container_report"
     "loop sem trabalho (WORKER_IDLE_EXIT_CODE) - espera dobra e docker stop envia o log:scenario_loop_idle_and_stop"
     "prazo da execução (WORKER_EXEC_DEADLINE, WORKER_RUN_ID) e reciclagem do loop (WORKER_MAX_ITERATIONS):scenario_deadline_and_recycle"
+    "variáveis por JSON (WORKER_ENV_JSON + WORKER_ENV_URL, preencher), segredos mascarados, causa e retorno; inválido sai com 78:scenario_env_json"
+    "prazo aplicado na execução única (WORKER_DEADLINE_ENFORCE) - SIGTERM no prazo, exit 124:scenario_deadline_enforce"
     "docker stop com WORKER_STOP_GRACE - script avisado com o display de pé, exit WORKER_STOP_EXIT_CODE:scenario_graceful_stop"
     "execução única com SCRIPT_URL:scenario_single_run_ok"
     "falha do script propaga exit code:scenario_single_run_failure_propagates"

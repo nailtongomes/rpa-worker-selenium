@@ -68,6 +68,16 @@ def run_info(timeout: int, started: int = None) -> dict:
     }
 
 
+def clear_result() -> None:
+    """WORKER_RESULT_FILE of an earlier run must not be reported as this one's (see worker_events)."""
+    path = os.getenv("WORKER_RESULT_FILE", "")
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def handle_sigterm(signum, _frame):
     """docker stop: a running script gets the SIGTERM and the server exits when it ends;
     with no script running, the server exits now."""
@@ -175,6 +185,7 @@ def download_and_execute_script(script_url, script_name, task_payload=None):
     try:
         info = run_info(WORKER_TIMEOUT)
         os.environ.update(info)
+        clear_result()
         print(f"{log_timestamp()} ⏳ Run {info['WORKER_RUN_ID']}: deadline in {WORKER_TIMEOUT}s (WORKER_EXEC_DEADLINE)")
         print(f"{log_timestamp()} ⬇️  Downloading script from: {mask_url(script_url)}")
         

@@ -366,3 +366,113 @@ def test_hide_url_and_errors_never_show_secrets(url):
     message = (f"HTTPSConnectionPool(host='x', port=443): Max retries exceeded with url: /{path} "
                f"(Caused by ...) for url: {url}")
     assert "SEGREDO" not in we.hide_text(message, url)
+
+
+# --- segredos, causa e retorno -----------------------------------------------------
+
+@pytest.fixture
+def secrets_env(clean_env):
+    for name in list(os.environ):
+        if we.SECRET_NAME.search(name) or name in we.SECRET_URLS or name == "WORKER_MASK_VARS":
+            clean_env.delenv(name, raising=False)
+    clean_env.delenv("WORKER_RESULT_FILE", raising=False)
+    return clean_env
+
+
+def test_secret_values_by_name_file_url_and_list(secrets_env, tmp_path):
+    secret_file = tmp_path / "vnc"
+    secret_file.write_text("senha-do-vnc\n")
+    secrets_env.setenv("A1_PFX_PASSWORD", "senha-do-a1")
+    secrets_env.setenv("TASK_AUTH_TOKEN", "tok-123456")
+    secrets_env.setenv("VNC_PASSWORD_FILE", str(secret_file))
+    secrets_env.setenv("PING_URL", "https://hc-ping.com/uuid-secreto")
+    secrets_env.setenv("CLIENTE_CPF", "123.456.789-00")
+    secrets_env.setenv("WORKER_MASK_VARS", "CLIENTE_CPF, OUTRA")
+    secrets_env.setenv("API_SENHA", "abc")  # curta demais: fica
+    secrets_env.setenv("USE_XVFB", "1")
+    text = ("a1=senha-do-a1 tok=tok-123456 vnc=senha-do-vnc ping=https://hc-ping.com/uuid-secreto "
+            "cpf=123.456.789-00 curta=abc xvfb=1")
+    assert we.mask(text) == ("a1=*** tok=*** vnc=*** ping=https://hc-ping.com/*** cpf=*** curta=abc xvfb=1")
+
+
+def test_mask_walks_dicts_and_lists(secrets_env):
+    secrets_env.setenv("PORTAL_SENHA", "minha-senha")
+    data = {"log": "login minha-senha ok", "itens": ["x", "minha-senha"], "n": 3, "minha-senha": True}
+    assert we.mask(data) == {"log": "login *** ok", "itens": ["x", "***"], "n": 3, "***": True}
+
+
+def test_mask_without_secrets_returns_the_same(secrets_env):
+    data = {"a": "b"}
+    assert we.mask(data) is data
+
+
+@pytest.mark.parametrize("code, stopped, idle, expected", [
+    (0, False, False, "ok"), (3, False, False, "falha"), (124, False, False, "tempo_esgotado"),
+    (137, False, False, "morto"), (78, False, False, "config_invalida"), (69, False, False, "ajuda_humana"),
+    (139, False, False, "sinal_11"), (143, False, False, "sinal_15"), (0, True, False, "parado"),
+    (75, False, True, "sem_trabalho"), (None, False, False, "desconhecida"), (255, False, False, "falha"),
+])
+def test_causa(clean_env, code, stopped, idle, expected):
+    clean_env.delenv("HANDOFF_EXIT_CODE", raising=False)
+    assert we.causa(code, stopped=stopped, idle=idle) == expected
+
+
+def test_causa_follows_handoff_exit_code(clean_env):
+    clean_env.setenv("HANDOFF_EXIT_CODE", "42")
+    assert we.causa(42) == "ajuda_humana" and we.causa(69) == "falha"
+
+
+def test_status_causa_and_retorno(tmp_path, secrets_env):
+    result = tmp_path / "retorno.json"
+    result.write_text(json.dumps({"processos": 42, "erros": ["x"]}))
+    assert we.parse_value("@causa:124") == "tempo_esgotado"
+    assert we.parse_value("@causa:75:idle") == "sem_trabalho"
+    assert we.parse_value(f"@json:{result}") == {"processos": 42, "erros": ["x"]}
+    result.write_text("{quebrado")
+    assert we.parse_value(f"@json:{result}") == "inválido: não é JSON"
+    result.write_text(json.dumps({"x": "a" * we.RESULT_MAX}))
+    assert we.parse_value(f"@json:{result}").startswith("inválido: maior que")
+    assert we.parse_value(f"@json:{tmp_path / 'nada.json'}") is None
+
+
+def test_status_file_is_masked(tmp_path, secrets_env):
+    secrets_env.setenv("PORTAL_TOKEN", "token-do-portal")
+    path = tmp_path / "status.json"
+    we.write_status({"ultima": {"retorno": {"msg": "usei token-do-portal"}}}, path)
+    assert "token-do-portal" not in path.read_text() and "usei ***" in path.read_text()
+
+
+def test_post_has_causa_retorno_and_no_secrets(worker_log, calls, secrets_env, tmp_path):
+    secrets_env.setenv("LOG_POST_URL", "https://logs.example.com/in")
+    secrets_env.setenv("PORTAL_SENHA", "senha-do-portal")
+    secrets_env.setenv("LOG_POST_FULL", "1")
+    result = tmp_path / "retorno.json"
+    result.write_text(json.dumps({"processos": 42, "nota": "senha-do-portal"}))
+    secrets_env.setenv("WORKER_RESULT_FILE", str(result))
+    with worker_log.open("a") as fh:
+        fh.write("[t] login com senha-do-portal\n")
+    we.main(["post", "--exit-code", "124"])
+    (call,) = calls
+    data = json.loads(call["data"]["dados"])
+    assert data["causa"] == "tempo_esgotado" and data["motivo"] == "falha"
+    assert data["retorno"] == {"processos": 42, "nota": "***"}
+    assert "senha-do-portal" not in call["data"]["dados"] and "login com ***" in data["log"]
+    assert b"senha-do-portal" not in call["files"]["log"][1] and b"login com ***" in call["files"]["log"][1]
+
+
+def test_post_stopped_and_without_result(worker_log, calls, secrets_env):
+    secrets_env.setenv("LOG_POST_URL", "https://logs.example.com/in")
+    we.main(["post", "--exit-code", "0", "--stopped"])
+    data = calls[0]["json"]
+    assert data["causa"] == "parado" and "retorno" not in data
+
+
+def test_ping_causa_placeholder_and_idle(clean_env, calls):
+    clean_env.setenv("PING_URL", "https://kuma.example.com/api/push/abc?status={status}&msg={causa}")
+    we.main(["ping", "start"])
+    we.main(["ping", "end", "--exit-code", "137"])
+    we.main(["ping", "end", "--exit-code", "0", "--idle"])
+    assert [c["url"] for c in calls] == [
+        "https://kuma.example.com/api/push/abc?status=up&msg=",
+        "https://kuma.example.com/api/push/abc?status=down&msg=morto",
+        "https://kuma.example.com/api/push/abc?status=up&msg=sem_trabalho"]

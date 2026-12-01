@@ -6,6 +6,48 @@
 
 set -e
 
+# --- Variables from a JSON (optional; see /app/worker_env.py) -----------------------------------
+# WORKER_ENV_FILE / WORKER_ENV_JSON are read here, before the defaults below (so a derived default,
+# e.g. PJEOFFICE_CONFIG_FILE, follows them); WORKER_ENV_URL is downloaded in main(), after the egress
+# relay. WORKER_ENV_GIVEN: names already set (docker run -e, then each source), which
+# WORKER_ENV_MODE=preencher (the default) never overrides. An invalid JSON stops the container (78).
+WORKER_ENV_GIVEN=" $(compgen -e | tr '\n' ' ')"
+
+# $1 = local | url. Applies the NUL-separated records written by worker_env.py ("NAME=value" sets,
+# "NAME" unsets); the content is never sourced or evaluated.
+worker_env_load() {
+    local stage="$1" records record name rc=0
+    if [ "$stage" = "local" ]; then
+        [ -n "${WORKER_ENV_JSON:-}" ] || [ -n "${WORKER_ENV_FILE:-}" ] || return 0
+    else
+        [ -n "${WORKER_ENV_URL:-}" ] || [ -n "${WORKER_ENV_URL_FILE:-}" ] || return 0
+    fi
+    records="$(mktemp)"
+    WORKER_ENV_GIVEN="${WORKER_ENV_GIVEN}" python /app/worker_env.py load --stage "$stage" --out "$records" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        rm -f "$records"
+        return "$rc"
+    fi
+    while IFS= read -r -d '' record; do
+        name="${record%%=*}"
+        [[ "$name" =~ ^[A-Z][A-Z0-9_]*$ ]] || continue
+        if [[ "$record" == *=* ]]; then
+            export "${name}=${record#*=}"
+        else
+            unset "$name"
+        fi
+        WORKER_ENV_GIVEN+="${name} "
+    done < "$records"
+    rm -f "$records"
+}
+
+if ! worker_env_load local; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ❌ WORKER_ENV_JSON/WORKER_ENV_FILE invalid: stopping (exit 78) so nothing runs with half the configuration"
+    exit 78
+fi
+# The JSON may carry secrets: the script gets the variables, not the whole JSON
+unset WORKER_ENV_JSON
+
 # Export environment variables for child processes
 export PYTHONUNBUFFERED=1
 export PYTHONDONTWRITEBYTECODE=1
@@ -51,6 +93,13 @@ export WORKER_STOP_EXIT_CODE=${WORKER_STOP_EXIT_CODE:-}
 # or 30m, 12h, 2d), between iterations, so the restart policy starts a fresh one. 0 = never.
 export WORKER_MAX_ITERATIONS=${WORKER_MAX_ITERATIONS:-0}
 export WORKER_MAX_UPTIME=${WORKER_MAX_UPTIME:-0}
+# Single run (SCRIPT_URL, no loop): 1 = the image itself sends SIGTERM at WORKER_EXEC_DEADLINE
+# (WORKER_DEADLINE_SECS) and SIGKILL WORKER_KILL_AFTER seconds later, exit 124/137 as in the loop.
+# 0 = the deadline only informs the script, as always.
+export WORKER_DEADLINE_ENFORCE=${WORKER_DEADLINE_ENFORCE:-0}
+# The script may write a small JSON here (counts, ids...): it goes to status.json (ultima.retorno)
+# and to the POST at the end (retorno). Removed before each run.
+export WORKER_RESULT_FILE=${WORKER_RESULT_FILE:-/app/tmp/retorno.json}
 
 # Run /app/preflight.py after the services start and stop the container if it fails
 # (off by default). PREFLIGHT_ARGS: extra options, e.g. "--browsers chrome --url https://...".
@@ -411,6 +460,7 @@ single_run_deadline() {
 export_run_info() {
     export WORKER_ITERATION="$1" WORKER_EXEC_STARTED_AT="$2" WORKER_EXEC_DEADLINE="${3:-}" WORKER_RUN_ID
     WORKER_RUN_ID="$(new_run_id)"
+    rm -f "${WORKER_RESULT_FILE}" 2>/dev/null || true
     if [ -n "${WORKER_EXEC_DEADLINE}" ]; then
         echo "$(log_timestamp) ⏳ Run ${WORKER_RUN_ID}: deadline $(date -d "@${WORKER_EXEC_DEADLINE}" '+%Y-%m-%d %H:%M:%S') ($(( WORKER_EXEC_DEADLINE - $2 ))s, WORKER_EXEC_DEADLINE)"
     fi
@@ -540,11 +590,13 @@ worker_status() {
     python /app/worker_events.py status "$@" || true
 }
 
-# PING_URL: start | end <exit code>. Never stops the worker.
+# PING_URL: start | end <exit code> [idle]. Never stops the worker.
 worker_ping() {
     ping_enabled || return 0
     if [ "$1" = "start" ]; then
         timeout 15 python /app/worker_events.py ping start || true
+    elif [ -n "${3:-}" ]; then
+        timeout 15 python /app/worker_events.py ping end --exit-code "$2" --idle || true
     else
         timeout 15 python /app/worker_events.py ping end --exit-code "$2" || true
     fi
@@ -596,12 +648,16 @@ after_execution() {
     [ "${3:-}" = "idle" ] && result=sem_trabalho
     if [ "$result" = "sem_trabalho" ]; then
         screen_watch_stop 0
-        worker_ping end 0
+        worker_ping end 0 idle
     else
         screen_watch_stop "$rc"
         worker_ping end "$rc"
     fi
+    # ultima.causa: the exit code in words (see worker_events.causa); ultima.retorno: WORKER_RESULT_FILE
+    local retorno="~ultima.retorno"
+    [ -f "${WORKER_RESULT_FILE}" ] && retorno="ultima.retorno=@json:${WORKER_RESULT_FILE}"
     worker_status "ultima.exit_code=${rc}" "ultima.resultado=${result}" "ultima.duracao_s=${duration}" \
+        "ultima.causa=@causa:${rc}${3:+:idle}" "$retorno" \
         ultima.fim=@now "ultima.id=${WORKER_RUN_ID:-}" "+contadores.${result}" "~execucao"
 }
 
@@ -1291,13 +1347,59 @@ timed_start() {
 
 # Single run with SCRIPT_URL: the container's exit code is the script's
 run_single() {
-    local began exit_code=0
+    local began exit_code=0 deadline remaining
     began=$(date +%s)
-    export_run_info 1 "$began" "$(single_run_deadline)"
+    deadline="$(single_run_deadline)"
+    export_run_info 1 "$began" "$deadline"
     before_execution 1
-    run_child download_and_execute || exit_code=$?
+    if [ "${WORKER_DEADLINE_ENFORCE}" = "1" ] && [ -z "$deadline" ]; then
+        echo "$(log_timestamp) ⚠️  WORKER_DEADLINE_ENFORCE=1 needs WORKER_DEADLINE_SECS: the script runs with no deadline"
+    fi
+    if [ "${WORKER_DEADLINE_ENFORCE}" = "1" ] && [ -n "$deadline" ]; then
+        remaining=$(( deadline - $(date +%s) ))
+        if [ "$remaining" -lt 1 ]; then
+            echo "$(log_timestamp) ⏱️  The deadline (WORKER_DEADLINE_SECS) passed before the script started: not running it"
+            exit_code=124
+        else
+            # Same as a loop iteration: SIGTERM at the deadline, SIGKILL WORKER_KILL_AFTER seconds later;
+            # the child bash traps TERM so it waits for the script
+            export -f log_timestamp mask_url download_script_with_retry run_measured download_and_execute
+            run_child timeout --kill-after="${WORKER_KILL_AFTER}" "$remaining" bash -c 'trap : TERM; download_and_execute' || exit_code=$?
+            if [ $exit_code -eq 124 ]; then
+                echo "$(log_timestamp) ⏱️  Deadline reached (WORKER_DEADLINE_SECS=${WORKER_DEADLINE_SECS}): script stopped with SIGTERM"
+            elif [ $exit_code -eq 137 ]; then
+                echo "$(log_timestamp) ⏱️  Deadline reached and the script ignored SIGTERM: killed after ${WORKER_KILL_AFTER}s more"
+            fi
+        fi
+    else
+        run_child download_and_execute || exit_code=$?
+    fi
     after_execution "$exit_code" "$began"
     return "$exit_code"
+}
+
+# WORKER_ENV_URL (optional): downloaded after the egress relay, so nothing leaves directly. A
+# variable it brings that the startup already used is honoured where possible (LOG_POST_URL starts
+# the log capture, WORKER_STATUS starts status.json); EGRESS_*, DISPLAY and FIREFOX_PROFILE_DIR are
+# refused by worker_env.py. Invalid or unavailable: the container stops with 78.
+load_env_url() {
+    [ -n "${WORKER_ENV_URL:-}" ] || [ -n "${WORKER_ENV_URL_FILE:-}" ] || return 0
+    local post_before=0 status_before="${WORKER_STATUS}" rc=0
+    log_post_enabled && post_before=1
+    echo "$(log_timestamp) 🧩 Downloading variables from WORKER_ENV_URL..."
+    worker_env_load url || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "$(log_timestamp) ❌ WORKER_ENV_URL invalid or unavailable: stopping (exit 78) so nothing runs with half the configuration"
+        exit 78
+    fi
+    WORKER_RUN_MODE="$(run_mode)"
+    setup_directories >/dev/null
+    if [ "$post_before" = "0" ] && log_post_enabled; then
+        capture_output
+    fi
+    if [ "${status_before}" != "1" ] && [ "${WORKER_STATUS}" = "1" ]; then
+        worker_status --init "modo=${WORKER_RUN_MODE}" fase=iniciando
+    fi
 }
 
 main() {
@@ -1316,6 +1418,7 @@ main() {
 
     # Optional egress relay: must come before any download
     setup_egress_proxy
+    load_env_url
 
     # Download Chrome profile at runtime if needed
     download_chrome_profile
@@ -1358,6 +1461,9 @@ main() {
         # No SCRIPT_URL and no loop mode, execute arguments as normal
         if log_post_enabled; then
             echo "$(log_timestamp) ⚠️  LOG_POST_URL does not apply to a direct command (it replaces the entrypoint): nothing is sent at the end"
+        fi
+        if [ "${WORKER_DEADLINE_ENFORCE}" = "1" ]; then
+            echo "$(log_timestamp) ⚠️  WORKER_DEADLINE_ENFORCE does not apply to a direct command (it replaces the entrypoint)"
         fi
         echo "$(log_timestamp) ▶️  Executing command: $*"
         export_run_info 1 "${WORKER_STARTED_AT}" "$(single_run_deadline)"

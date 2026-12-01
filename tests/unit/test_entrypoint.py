@@ -5,6 +5,7 @@ Não executam o entrypoint (ele cria diretórios em /app e /root); a execução
 real é validada pelos testes de imagem.
 """
 
+import json
 import os
 import pathlib
 import re
@@ -82,6 +83,8 @@ def test_entrypoint_shellcheck_errors():
         ("WORKER_STOP_EXIT_CODE", ""),
         ("WORKER_MAX_ITERATIONS", "0"),
         ("WORKER_MAX_UPTIME", "0"),
+        ("WORKER_DEADLINE_ENFORCE", "0"),  # o prazo só informa o script, como antes
+        ("WORKER_RESULT_FILE", "/app/tmp/retorno.json"),
     ],
 )
 def test_entrypoint_env_defaults(entrypoint_text, var, default):
@@ -647,7 +650,7 @@ def test_every_run_exports_its_info(entrypoint_text):
     assert loop.index("export_run_info") < loop.index("before_execution") < loop.index("run_child timeout")
     assert 'deadline=$((began + timeout_secs))' in loop
     single = _function_body(entrypoint_text, "run_single")
-    assert 'export_run_info 1 "$began" "$(single_run_deadline)"' in single
+    assert 'deadline="$(single_run_deadline)"' in single and 'export_run_info 1 "$began" "$deadline"' in single
     main = _function_body(entrypoint_text, "main")
     assert main.index('export_run_info 1 "${WORKER_STARTED_AT}" "$(single_run_deadline)"') < main.index('exec "$@"')
 
@@ -754,3 +757,150 @@ def test_script_pids_skips_shells_and_the_resource_meter(tmp_path):
     result = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=30,
                             env={"PATH": "/usr/bin:/bin"})
     assert result.stdout.splitlines() == ['python3 -c import time; time.sleep(20) '], result
+
+
+# --- variáveis por JSON, causa, retorno do script, prazo aplicado ------------------------------------
+
+APP_DIR = ENTRYPOINT.parent
+
+
+def test_env_json_is_loaded_before_the_defaults(entrypoint_text):
+    """Antes dos padrões: um padrão derivado (PJEOFFICE_CONFIG_FILE) segue o que veio do JSON."""
+    top = entrypoint_text.index("\nif ! worker_env_load local; then")
+    assert top < entrypoint_text.index("export PYTHONUNBUFFERED=1")
+    assert top < entrypoint_text.index("export PJEOFFICE_CONFIG_FILE=")
+    block = entrypoint_text[top:entrypoint_text.index("export PYTHONUNBUFFERED=1")]
+    assert "exit 78" in block and "unset WORKER_ENV_JSON" in block
+    assert entrypoint_text.index('WORKER_ENV_GIVEN=" $(compgen -e') < top
+
+
+def test_env_url_is_loaded_after_the_relay_and_before_any_download(entrypoint_text):
+    main = _function_body(entrypoint_text, "main")
+    assert main.index("setup_egress_proxy") < main.index("load_env_url") < main.index("download_chrome_profile")
+    assert main.index("load_env_url") < main.index("start_xvfb")
+    assert "exit 78" in _function_body(entrypoint_text, "load_env_url")
+
+
+def _env_loader(tmp_path, call, env):
+    prelude = (f'python() {{ if [ "$1" = /app/worker_env.py ]; then shift; python3 {APP_DIR}/worker_env.py "$@"; '
+               'else command python3 "$@"; fi; }\n'
+               "WORKER_ENV_GIVEN=\" $(compgen -e | tr '\\n' ' ')\"\n")
+    base = {"WORKER_ENV_SOURCES_FILE": str(tmp_path / "fontes.json")}
+    return _run_function(tmp_path, ["worker_env_load"], call, env={**base, **env}, prelude=prelude)
+
+
+@pytest.mark.parametrize("mode, xvfb, velha", [("", "0", "fica"), ("substituir", "1", "<apagada>")])
+def test_worker_env_load_exports_without_evaluating(tmp_path, mode, xvfb, velha):
+    marker = tmp_path / "injetado"
+    payload = {"USE_XVFB": True, "CLIENTE": "a b\nc", "SENHA_PORTAL": f"x=y;$(touch {marker})`touch {marker}`"}
+    if mode:
+        payload["VELHA"] = None
+    env = {"WORKER_ENV_JSON": json.dumps(payload), "USE_XVFB": "0", "VELHA": "fica"}
+    if mode:
+        env["WORKER_ENV_MODE"] = mode
+    result = _env_loader(tmp_path, 'worker_env_load local || echo "rc=$?"\n'
+                         'printf "XVFB=%s\\nCLIENTE=[%s]\\nSENHA=[%s]\\nVELHA=%s\\n" "$USE_XVFB" "$CLIENTE" '
+                         '"$SENHA_PORTAL" "${VELHA-<apagada>}"\n'
+                         'bash -c \'printf "FILHO=%s\\n" "$CLIENTE"\'', env)
+    out = result.stdout
+    assert "rc=" not in out, result.stderr
+    assert f"XVFB={xvfb}" in out and "CLIENTE=[a b\nc]" in out and f"VELHA={velha}" in out, out
+    assert f"SENHA=[x=y;$(touch {marker})`touch {marker}`]" in out and not marker.exists()
+    assert "FILHO=a b" in out, "as variáveis vão para os processos filhos (export)"
+
+
+def test_worker_env_load_fails_with_78_and_applies_nothing(tmp_path):
+    env = {"WORKER_ENV_JSON": json.dumps({"CLIENTE": "x", "USE_XVFB": "talvez"})}
+    result = _env_loader(tmp_path, 'worker_env_load local || echo "rc=$?"; echo "CLIENTE=${CLIENTE-nada}"', env)
+    assert "rc=78" in result.stdout and "CLIENTE=nada" in result.stdout, result
+    assert "USE_XVFB: valor incompatível" in result.stderr
+
+
+def test_worker_env_load_skips_without_variables(tmp_path):
+    result = _env_loader(tmp_path, 'worker_env_load local; echo "rc=$?"; worker_env_load url; echo "rc=$?"', {})
+    assert result.stdout.split() == ["rc=0", "rc=0"] and not result.stderr
+
+
+@pytest.mark.parametrize("load, expected_rc", [("export LOG_POST_URL=http://x WORKER_STATUS=1", 0), ("return 78", 78)])
+def test_load_env_url_starts_what_the_url_turned_on(tmp_path, load, expected_rc):
+    prelude = (f"worker_env_load() {{ {load}; }}\ncapture_output() {{ echo CAPTURA; }}\n"
+               "worker_status() { echo \"STATUS $*\"; }\nrun_mode() { echo loop; }\nsetup_directories() { :; }\n")
+    result = _run_function(tmp_path, ["log_post_enabled", "load_env_url"], "load_env_url; echo fim",
+                           env={"WORKER_ENV_URL": "http://env", "WORKER_STATUS": "0"}, prelude=prelude)
+    assert result.returncode == expected_rc, result
+    if expected_rc == 0:
+        assert "CAPTURA" in result.stdout and "STATUS --init modo=loop fase=iniciando" in result.stdout
+    else:
+        assert "fim" not in result.stdout and "exit 78" in result.stdout
+
+
+def test_export_run_info_clears_the_last_result(tmp_path):
+    result_file = tmp_path / "retorno.json"
+    result_file.write_text("{}")
+    _run_function(tmp_path, ["new_run_id", "export_run_info"], "export_run_info 1 0 ''",
+                  env={"WORKER_RESULT_FILE": str(result_file)})
+    assert not result_file.exists()
+
+
+@pytest.mark.parametrize("idle, causa, ping", [("", "@causa:124", "ping end --exit-code 124\n"),
+                                               ("idle", "@causa:75:idle", "ping end --exit-code 0 --idle")])
+@pytest.mark.parametrize("with_result", [True, False])
+def test_after_execution_reports_causa_and_result(tmp_path, idle, causa, ping, with_result):
+    rc = "75" if idle else "124"
+    result_file = tmp_path / "retorno.json"
+    if with_result:
+        result_file.write_text('{"processos": 1}')
+    result = _run_function(
+        tmp_path, ["ping_enabled", "worker_status", "worker_ping", "screen_watch_stop", "after_execution"],
+        f"SCREEN_WATCH_PID=''; after_execution {rc} $(date +%s) '{idle}'",
+        env={"PING_URL": "http://hc/abc", "WORKER_STATUS": "1", "WORKER_RESULT_FILE": str(result_file)},
+        prelude=_FAKE_PYTHON)
+    out = result.stdout + "\n"
+    assert f"ultima.causa={causa}" in out and ping in out, out
+    retorno = f"ultima.retorno=@json:{result_file}" if with_result else "~ultima.retorno"
+    assert retorno in out, out
+
+
+_SINGLE = ["log_post_enabled", "stop_grace", "run_child", "duration_secs", "new_run_id", "single_run_deadline",
+           "export_run_info", "run_single"]
+
+
+def _single_prelude(job):
+    return ("before_execution() { :; }\nafter_execution() { echo \"after $1\"; }\nmask_url() { :; }\n"
+            "download_script_with_retry() { :; }\nrun_measured() { :; }\n"
+            f"download_and_execute() {{ {job}; }}\n")
+
+
+@pytest.mark.parametrize("job, rc, message", [
+    ("python3 -c 'import time; time.sleep(30)'", 124, "script stopped with SIGTERM"),
+    ("python3 -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'", 137,
+     "ignored SIGTERM"),
+])
+def test_deadline_enforce_stops_the_single_run(tmp_path, job, rc, message):
+    began = time.monotonic()
+    result = _run_function(tmp_path, _SINGLE, "set -e; run_single; echo nunca", prelude=_single_prelude(job),
+                           env={"WORKER_DEADLINE_ENFORCE": "1", "WORKER_DEADLINE_SECS": "2", "WORKER_KILL_AFTER": "1",
+                                "WORKER_STARTED_AT": str(int(time.time())),
+                                "WORKER_RESULT_FILE": str(tmp_path / "r.json")})
+    elapsed = time.monotonic() - began
+    assert result.returncode == rc and f"after {rc}" in result.stdout and message in result.stdout, result
+    assert elapsed < 8, elapsed
+
+
+def test_deadline_enforce_does_not_start_after_the_deadline(tmp_path):
+    marker = tmp_path / "rodou"
+    result = _run_function(tmp_path, _SINGLE, "run_single", prelude=_single_prelude(f"touch {marker}"),
+                           env={"WORKER_DEADLINE_ENFORCE": "1", "WORKER_DEADLINE_SECS": "2",
+                                "WORKER_STARTED_AT": str(int(time.time()) - 10),
+                                "WORKER_RESULT_FILE": str(tmp_path / "r.json")})
+    assert result.returncode == 124 and not marker.exists() and "not running it" in result.stdout, result
+
+
+@pytest.mark.parametrize("enforce, secs", [("1", ""), ("0", "2")])
+def test_without_enforce_or_deadline_the_script_runs_as_always(tmp_path, enforce, secs):
+    result = _run_function(tmp_path, _SINGLE, "run_single", prelude=_single_prelude("sleep 3; return 3"),
+                           env={"WORKER_DEADLINE_ENFORCE": enforce, "WORKER_DEADLINE_SECS": secs,
+                                "WORKER_STARTED_AT": str(int(time.time())),
+                                "WORKER_RESULT_FILE": str(tmp_path / "r.json")})
+    assert result.returncode == 3 and "after 3" in result.stdout, result
+    assert ("needs WORKER_DEADLINE_SECS" in result.stdout) == (enforce == "1" and not secs)

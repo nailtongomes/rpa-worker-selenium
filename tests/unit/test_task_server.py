@@ -359,3 +359,14 @@ def test_server_ends_with_1_when_the_task_breaks(monkeypatch):
     with pytest.raises(SystemExit):
         task_server.download_and_execute_script("https://x/a.py", "a.py")
     assert exits == [1] and task_server.task_executing is False
+
+
+def test_clear_result_removes_the_last_run_result(monkeypatch, tmp_path):
+    result = tmp_path / "retorno.json"
+    result.write_text("{}")
+    monkeypatch.setenv("WORKER_RESULT_FILE", str(result))
+    task_server.clear_result()
+    assert not result.exists()
+    task_server.clear_result()  # sem arquivo: nada acontece
+    monkeypatch.delenv("WORKER_RESULT_FILE")
+    task_server.clear_result()
