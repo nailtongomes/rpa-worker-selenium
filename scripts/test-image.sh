@@ -805,6 +805,43 @@ scenario_standby() {
     return "$ok"
 }
 
+scenario_standby_task_restarts() {
+    # WORKER_MODE=standby: uma tarefa por container. Depois de rodar o script (servido por HTTPS local, que o
+    # /task exige), o servidor sai sozinho para a política de restart subir um container limpo.
+    local name="rpa-test-standby-task-$$" log="$RESULTS/logs/standby-task.log" ok=0 code="" state=""
+    local prep='openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 \
+-days 1 -keyout /tmp/tls-key.pem -out /tmp/tls-cert.pem >/dev/null 2>&1
+python3 /repo/tests/image/fixtures/https_server.py 8443 /repo/tests/image/fixtures /tmp/tls-cert.pem /tmp/tls-key.pem \
+>/dev/null 2>&1 &
+sleep 1; exec /app/entrypoint.sh "$@"'
+    docker rm -f "$name" >/dev/null 2>&1
+    docker run -d --name "$name" -v "$REPO:/repo:ro" "${EXTRA_ARGS[@]}" -e WORKER_MODE=standby \
+        -e TASK_AUTH_TOKEN=test-token -e REQUESTS_CA_BUNDLE=/tmp/tls-cert.pem \
+        --entrypoint bash "$IMAGE" -c "$prep" _ >/dev/null || return 1
+    for _ in $(seq 1 30); do
+        [ "$(docker exec "$name" curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/health 2>/dev/null)" = "200" ] && break
+        sleep 1
+    done
+    code="$(docker exec "$name" curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Authorization: Bearer test-token' \
+        -H 'Content-Type: application/json' \
+        -d '{"script_url": "https://127.0.0.1:8443/job_deadline.py", "script_name": "job_deadline.py", "payload": {"k": 1}}' \
+        http://127.0.0.1:8080/task 2>/dev/null)"
+    echo "/task: HTTP $code"
+    for _ in $(seq 1 60); do
+        state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$name" 2>/dev/null)"
+        [[ "$state" == exited* ]] && break
+        sleep 1
+    done
+    docker logs "$name" > "$log" 2>&1
+    docker rm -f "$name" >/dev/null 2>&1
+    grep -E "JOB-DEADLINE|Script completed|Triggering container restart|Script failed" "$log"
+    echo "estado do container: ${state}"
+    [ "$code" = "202" ] || { echo "a tarefa não foi aceita"; ok=1; }
+    grep -q "JOB-DEADLINE iteracao=1 id=.* prazo=[0-9]" "$log" || { echo "o script não rodou (ou sem prazo)"; ok=1; }
+    [ "$state" = "exited 0" ] || { echo "o container devia sair sozinho com 0 depois da tarefa (está: ${state})"; ok=1; }
+    return "$ok"
+}
+
 # --- execução -----------------------------------------------------------------
 
 echo "🧪 Testando $IMAGE (online=$RUN_ONLINE_TESTS, features=$EXPECT_FEATURES)"
@@ -838,6 +875,7 @@ SCENARIOS=(
     "estabilidade do browser - 3 containers simultâneos (sem e com PJeOffice, sessão de 120 s, 2 GB e 1 CPU):scenario_stability_concurrent"
     "comando direto (passthrough):scenario_passthrough_command"
     "modo standby (HTTP):scenario_standby"
+    "modo standby - tarefa roda e o container sai para reiniciar limpo:scenario_standby_task_restarts"
 )
 
 for entry in "${SCENARIOS[@]}"; do

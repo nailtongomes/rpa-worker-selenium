@@ -118,6 +118,11 @@ browser não aparece no VNC: use `SB(uc=True, headed=True)` ou `Driver(uc=True)`
 Veja [`examples/compose/docker-compose.standby.yml`](examples/compose/docker-compose.standby.yml)
 e a seção "Standby" de [`docs/WORKER.md`](docs/WORKER.md).
 
+Uma tarefa por container: depois de rodar o script (com sucesso, falha ou timeout), o servidor sai com exit `0`
+(`1` se o próprio worker falhar no meio da tarefa) e a política de restart (`restart: always`, como no compose de
+exemplo) sobe um container limpo para a próxima. Se o download do script falhar, o script não roda e o servidor
+continua esperando outra tarefa.
+
 ### Certificado digital A1
 
 A imagem traz `/app/a1cert.py` para os scripts configurarem o A1 em Python:

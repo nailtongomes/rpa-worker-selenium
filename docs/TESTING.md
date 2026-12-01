@@ -70,6 +70,7 @@ Cenários (cada um é um `docker run` separado; qualquer falha => exit 1):
 | estabilidade do browser: 3 containers simultâneos | mesmos limites, ao mesmo tempo: sem PJeOffice e com PJeOffice (`modos`, `sequencial`, `sessoes`, `recuperacao`, `uc_especial`) e uma sessão `prolongada` de 120 s; tabela com pico de memória, OOM kill, zombies, RSS do PJeOffice e degradação de tempo (aviso acima de 3x). Relatórios e diagnóstico das falhas em `test-results/stability/` ([detalhes](CHROMEDRIVER_STABILITY.md)) |
 | comando direto | `docker run <imagem> python --version` |
 | modo standby | `/health` = 200 e `/task` sem token = 401 |
+| modo standby - uma tarefa por container | Tarefa com o script servido por HTTPS local (autoassinado, `REQUESTS_CA_BUNDLE`; o `/task` só aceita `https://`): `/task` = 202, o script roda com prazo (`WORKER_EXEC_DEADLINE`) e o container sai sozinho com 0, para a política de restart subir outro limpo |
 
 Os cenários com script usam um servidor HTTP **dentro do container** servindo
 `tests/image/fixtures/` (página de teste, `job_ok.py`, `job_fail.py`, `job_stuck.py`, `job_idle.py`, `helper_mod.py`),
