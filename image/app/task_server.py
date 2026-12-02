@@ -17,6 +17,10 @@ Environment Variables:
   when it ends
 - RESOURCE_SUMMARY: 1 (default) prints CPU/memory average and peaks after the script
   (/app/resource_usage.py)
+- "env" in the task (optional): variables for that script only, validated like WORKER_ENV_JSON
+  (/app/worker_env.py); "env_mode" preencher (default, only what is not set) or substituir. What only
+  the startup or the loop uses (USE_*, WORKER_TIMEOUT, SCRIPT_URL...) is refused with 400. Values are
+  never logged nor echoed back, and secrets among them are masked in the script's output.
 """
 
 import os
@@ -31,6 +35,8 @@ import uuid
 from datetime import datetime
 from flask import Flask, request, jsonify
 from script_downloader import download_file, get_filename_from_url, mask_url
+import worker_env
+import worker_events
 
 app = Flask(__name__)
 
@@ -166,11 +172,27 @@ def validate_payload(payload):
     if "payload" in payload:
         if not isinstance(payload["payload"], dict):
             return False, "payload field must be a JSON object"
-    
+
+    if "env" in payload or "env_mode" in payload:
+        try:
+            task_env(payload)
+        except worker_env.ConfigError as exc:
+            return False, f"env: {exc}"
+
     return True, None
 
 
-def download_and_execute_script(script_url, script_name, task_payload=None):
+def task_env(payload):
+    """(environment of the script, names applied, names kept) for the task's optional "env"."""
+    if "env" not in payload and "env_mode" not in payload:
+        return None, [], []
+    mode = payload.get("env_mode") or ""
+    if not isinstance(mode, str):
+        raise worker_env.ConfigError("env_mode: use preencher ou substituir")
+    return worker_env.task_environment(payload.get("env", {}), mode)
+
+
+def download_and_execute_script(script_url, script_name, task_payload=None, script_env=None):
     """
     Download and execute the specified script.
     After execution completes, triggers container restart.
@@ -179,6 +201,7 @@ def download_and_execute_script(script_url, script_name, task_payload=None):
         script_url: URL of the script to download
         script_name: Name of the script file
         task_payload: Optional payload to pass to the script
+        script_env: Optional environment of the script (the task's "env" applied)
     """
     global task_executing, current_proc
     
@@ -214,7 +237,15 @@ def download_and_execute_script(script_url, script_name, task_payload=None):
             print(f"{log_timestamp()} 📄 Task payload saved to: {payload_file}")
         
         print(f"{log_timestamp()} ▶️  Executing script with timeout {WORKER_TIMEOUT}s...")
-        
+
+        env = None
+        secrets = []
+        if script_env is not None:
+            # The run's WORKER_* and TASK_PAYLOAD_FILE were set above in os.environ
+            env = {**script_env, **{k: os.environ[k] for k in (*info, "SCRIPT_URL", "TASK_PAYLOAD_FILE")
+                                    if k in os.environ}}
+            secrets = worker_events.secret_values(env)
+
         # Execute the script with timeout
         # Own process group: on timeout the whole tree (script, browsers) is killed
         proc = subprocess.Popen(
@@ -223,10 +254,13 @@ def download_and_execute_script(script_url, script_name, task_payload=None):
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
+            env=env,
         )
         current_proc = proc
         try:
             stdout, stderr = proc.communicate(timeout=WORKER_TIMEOUT)
+            if secrets:
+                stdout, stderr = worker_events.mask(stdout, secrets), worker_events.mask(stderr, secrets)
 
             if proc.returncode == 0:
                 print(f"{log_timestamp()} ✅ Script completed successfully")
@@ -343,16 +377,21 @@ def receive_task():
         script_url = payload["script_url"]
         script_name = payload["script_name"]
         task_payload = payload.get("payload")
-        
+        script_env, applied, kept = task_env(payload)
+
         print(f"{log_timestamp()} ✅ Task validated successfully")
         print(f"{log_timestamp()} 📝 Script URL: {mask_url(script_url)}")
         print(f"{log_timestamp()} 📝 Script Name: {script_name}")
-        
+        if script_env is not None:
+            # Names only, never the values
+            print(f"{log_timestamp()} 🧩 Task env: {len(applied)} variable(s): {worker_env.names(applied)}"
+                  + (f"; {len(kept)} already set, kept (preencher): {worker_env.names(kept)}" if kept else ""))
+
         # Start execution in a background thread
         # This allows us to return immediately while the script executes
         execution_thread = threading.Thread(
             target=download_and_execute_script,
-            args=(script_url, script_name, task_payload),
+            args=(script_url, script_name, task_payload, script_env),
             daemon=True
         )
         execution_thread.start()

@@ -27,9 +27,19 @@ O log mostra só os nomes, nunca os valores. ``/app/tmp/worker-env.json`` guarda
 variável (sem os valores). Os valores de nomes com cara de segredo (``*PASSWORD*``, ``*TOKEN*``...)
 e os listados em ``WORKER_MASK_VARS`` saem como ``***`` no POST do log e no ``status.json``.
 
-Chamado pelo entrypoint (``load --stage local|url --out ARQ``): grava ``NOME=valor\\0`` (definir) ou
-``NOME\\0`` (apagar) para o bash, que nunca faz ``source`` do conteúdo. Para conferir um JSON antes de
-usar: ``python /app/worker_env.py check arquivo.json``.
+A cada iteração do loop (``WORKER_ENV_REFRESH=1``): a URL é baixada de novo antes de cada iteração
+(a partir da segunda) e as variáveis voltam a ser as de antes da URL mais as do JSON novo (o que sumiu
+do JSON some do ambiente). As que só valem na partida (``USE_*``, ``SCREEN_*``, ``VNC_*``, ``PJEOFFICE_*``,
+``WORKER_MODE``...) ficam como estão, com aviso se mudaram. Falhou: a iteração não roda (``causa``
+``config_invalida``) e o loop tenta de novo na próxima.
+
+No standby, o ``POST /task`` aceita ``"env": {...}`` (e ``"env_mode"``) com as mesmas regras, só para
+aquela tarefa; o que só vale na partida ou no loop (``WORKER_TIMEOUT``, ``SCRIPT_URL``...) é recusado (400).
+
+Chamado pelo entrypoint (``load --stage local|url|refresh --out ARQ``): grava ``NOME=valor\\0`` (definir),
+``NOME\\0`` (apagar) ou ``?NOME\\0`` (guardar o valor de antes da URL, para a próxima iteração) para o
+bash, que nunca faz ``source`` do conteúdo. Para conferir um JSON antes de usar:
+``python /app/worker_env.py check arquivo.json``.
 """
 
 import argparse
@@ -66,6 +76,18 @@ DENIED_PREFIXES = ("LD_", "PYTHON", "BASH_", "XDG_", "WORKER_ENV_", "WORKER_EXEC
 # Já usadas quando a URL é baixada (relay, display, perfil do Firefox): só pelo JSON/arquivo
 LOCAL_ONLY_PREFIXES = ("EGRESS_",)
 LOCAL_ONLY_NAMES = {"DISPLAY", "FIREFOX_PROFILE_DIR"}
+# Só valem na partida do container (serviços, modo, captura do log): a atualização de cada iteração
+# (WORKER_ENV_REFRESH) não as muda e uma tarefa do standby não pode trazê-las
+STARTUP_PREFIXES = ("USE_", "SCREEN_", "VNC_", "NOVNC_", "EGRESS_", "PJEOFFICE_", "TASK_", "PREFLIGHT_",
+                    "LOG_POST_")
+STARTUP_NAMES = {"WORKER_MODE", "WORKER_LOOP", "WORKER_STATUS", "WORKER_DEADLINE_ENFORCE", "CHROME_PROFILE_URL",
+                 "DISPLAY", "FIREFOX_PROFILE_DIR", "LOG_MAX_MB"}
+# Controlam o loop ou o download do script: no standby quem manda é o próprio POST /task
+TASK_DENIED_NAMES = {
+    "WORKER_TIMEOUT", "WORKER_KILL_AFTER", "WORKER_RESTART_DELAY", "WORKER_IDLE_EXIT_CODE", "WORKER_IDLE_MAX_DELAY",
+    "WORKER_MAX_ITERATIONS", "WORKER_MAX_UPTIME", "WORKER_DEADLINE_SECS", "WORKER_CLEANUP", "WORKER_STOP_GRACE",
+    "WORKER_STOP_EXIT_CODE", "SCRIPT_URL", "HELPER_URLS", "SCRIPT_SHA256", "RESOURCE_SUMMARY",
+}
 # Padrões da imagem calculados a partir de outra variável: seguem a nova quando vêm da URL
 DERIVED = {"PJEOFFICE_CONFIG_DIR": ("PJEOFFICE_CONFIG_FILE", "{}/pjeoffice-pro.config")}
 
@@ -97,6 +119,8 @@ FORMATS = {
     **{name: (f"(?:{_HTTP})?", "vazio ou URL http(s)://") for name in (
         "SCRIPT_URL", "LOG_POST_URL", "PING_URL", "HANDOFF_URL", "CHROME_PROFILE_URL")},
     "HELPER_URLS": (r"(?:https?://[^\s,]+(?:\s*,\s*https?://[^\s,]+)*)?", "URLs http(s):// separadas por vírgula"),
+    "PREFLIGHT_URLS": (r"(?:https?://[^\s,]+(?:[\s,]+https?://[^\s,]+)*)?",
+                       "URLs http(s):// separadas por vírgula ou espaço"),
     "SCRIPT_SHA256": (r"(?:[0-9a-fA-F]{64})?", "vazio ou SHA-256 (64 hex)"),
     "PJEOFFICE_JAVA_XMX": (r"(?:[0-9]+[mMgG])?", "vazio ou 512m, 1g"),
 }
@@ -270,20 +294,30 @@ def to_text(name: str, value) -> Optional[str]:
     raise ConfigError(f"{name}: {kind} não vira variável de ambiente (use texto, número ou booleano)")
 
 
+def startup_only(name: str) -> bool:
+    """Só vale na partida do container (ver STARTUP_*)."""
+    return name in STARTUP_NAMES or name.startswith(STARTUP_PREFIXES)
+
+
 def check_name(name, stage: str) -> None:
     if not isinstance(name, str) or not NAME.match(name):
         shown = name if isinstance(name, str) and len(name) <= 40 else "(nome longo)"
         raise ConfigError(f"chave {shown!r}: use letras maiúsculas, números e _ (ex.: CLIENTE_ID)")
     if name in DENIED_NAMES or name.startswith(DENIED_PREFIXES):
         raise ConfigError(f"{name}: variável do sistema ou da própria imagem, não pode vir do JSON")
-    if stage == "url" and (name in LOCAL_ONLY_NAMES or name.startswith(LOCAL_ONLY_PREFIXES)):
+    if stage == "task":
+        if startup_only(name) or name in TASK_DENIED_NAMES:
+            raise ConfigError(f"{name}: não vale numa tarefa do standby (só na partida do container); "
+                              "passe no docker run ou no WORKER_ENV_*")
+        return
+    if stage in ("url", "refresh") and (name in LOCAL_ONLY_NAMES or name.startswith(LOCAL_ONLY_PREFIXES)):
         raise ConfigError(f"{name}: já usada quando a URL é baixada; passe no WORKER_ENV_JSON, "
                           "no WORKER_ENV_FILE ou no docker run")
 
 
 def check_format(name: str, text: str) -> None:
     rule = FORMATS.get(name)
-    if rule and not re.fullmatch(rule[0], text.strip() if name == "HELPER_URLS" else text):
+    if rule and not re.fullmatch(rule[0], text.strip() if name in ("HELPER_URLS", "PREFLIGHT_URLS") else text):
         raise ConfigError(f"{name}: valor incompatível (esperado: {rule[1]})")
 
 
@@ -302,14 +336,24 @@ def validate(data: dict, stage: str, mode: str) -> dict:
     return result
 
 
-def plan(values: dict, given: set, mode: str, stage: str) -> tuple:
-    """(o que aplicar, nomes mantidos por já estarem definidos)."""
-    apply, kept = {}, []
+def plan(values: dict, given: set, mode: str, stage: str, environ=None) -> tuple:
+    """(o que aplicar, nomes mantidos por já estarem definidos[, só da partida e mudaram]).
+
+    Na etapa ``refresh`` (cada iteração do loop) as variáveis que só valem na partida ficam de fora;
+    o terceiro item lista as que mudaram em relação ao ambiente atual (para avisar)."""
+    environ = os.environ if environ is None else environ
+    apply, kept, startup_changed = {}, [], []
     for name, text in values.items():
         if mode == "preencher" and name in given:
             kept.append(name)
             continue
+        if stage == "refresh" and startup_only(name):
+            if environ.get(name) != text:
+                startup_changed.append(name)
+            continue
         apply[name] = text
+    if stage == "refresh":
+        return apply, kept, startup_changed
     if stage == "url":
         for source, (derived, template) in DERIVED.items():
             if source in apply and apply[source] is not None and derived not in apply and derived not in given:
@@ -319,9 +363,13 @@ def plan(values: dict, given: set, mode: str, stage: str) -> tuple:
 
 # --- saída ------------------------------------------------------------------------------------
 
-def write_records(path: Path, apply: dict) -> None:
+def write_records(path: Path, apply: dict, remember: bool = False) -> None:
+    """``remember``: antes de cada variável que muda a cada iteração, ``?NOME`` pede ao bash para guardar
+    o valor de antes da URL (WORKER_ENV_REFRESH volta a ele antes de aplicar o JSON novo)."""
     with open(path, "wb") as fh:
         for name, text in apply.items():
+            if remember and not startup_only(name):
+                fh.write(f"?{name}".encode("utf-8") + b"\0")
             record = name if text is None else f"{name}={text}"
             fh.write(record.encode("utf-8") + b"\0")
 
@@ -361,9 +409,13 @@ def cmd_load(args) -> int:
         say(f"❌ {exc}")
         return EXIT_CONFIG
     given = set(os.getenv("WORKER_ENV_GIVEN", "").split())
-    apply, kept = plan(values, given, mode, args.stage)
-    write_records(Path(args.out), apply)
+    planned = plan(values, given, mode, args.stage)
+    apply, kept = planned[0], planned[1]
+    write_records(Path(args.out), apply, remember=args.stage in ("url", "refresh"))
     record_sources(origins, apply, mode)
+    if args.stage == "refresh" and planned[2]:
+        say(f"⚠️  {len(planned[2])} variável(is) que só vale(m) na partida mudou(aram) no JSON e fica(m) como "
+            f"estava(m) até o próximo container: {names(planned[2])}")
     where = sorted(set(origins.values()))
     if apply:
         say(f"🧩 {' + '.join(where)}: {len(apply)} variável(is) ({mode}): {names(apply)}")
@@ -373,6 +425,29 @@ def cmd_load(args) -> int:
     if not apply and not kept:
         say(f"🧩 {' + '.join(where) or 'WORKER_ENV'}: nenhuma variável")
     return 0
+
+
+def task_environment(env, mode: str = "", environ=None) -> tuple:
+    """Ambiente do script de uma tarefa do standby (``"env"`` do POST /task).
+
+    Devolve (ambiente completo, nomes aplicados, nomes mantidos); levanta ConfigError (sem valores na
+    mensagem) se o ``env`` ou o ``env_mode`` forem inválidos."""
+    environ = dict(os.environ if environ is None else environ)
+    mode = (mode or "preencher").strip()
+    if mode not in MODES:
+        raise ConfigError(f"env_mode={mode[:20]}: use preencher ou substituir")
+    if not isinstance(env, dict):
+        raise ConfigError("env precisa ser um objeto {\"NOME\": valor}")
+    if len(env) > MAX_KEYS:
+        raise ConfigError(f"env: mais de {MAX_KEYS} variáveis")
+    values = validate(env, "task", mode)
+    apply, kept = plan(values, set(environ), mode, "task")
+    for name, text in apply.items():
+        if text is None:
+            environ.pop(name, None)
+        else:
+            environ[name] = text
+    return environ, sorted(apply), sorted(kept)
 
 
 def cmd_check(args) -> int:
@@ -395,7 +470,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("load", help="usado pelo entrypoint")
-    p.add_argument("--stage", choices=["local", "url"], required=True)
+    p.add_argument("--stage", choices=["local", "url", "refresh"], required=True)
     p.add_argument("--out", required=True)
     p.set_defaults(func=cmd_load)
     p = sub.add_parser("check", help="confere um arquivo JSON")

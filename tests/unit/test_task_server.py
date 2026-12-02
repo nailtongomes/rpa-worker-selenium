@@ -370,3 +370,99 @@ def test_clear_result_removes_the_last_run_result(monkeypatch, tmp_path):
     task_server.clear_result()  # sem arquivo: nada acontece
     monkeypatch.delenv("WORKER_RESULT_FILE")
     task_server.clear_result()
+
+
+# --- "env" da tarefa (worker_env.py, só para aquele script) ----------------------------------------
+
+_TASK = {"script_url": "https://example.com/tarefa.py", "script_name": "tarefa.py"}
+
+
+@pytest.mark.parametrize("env, env_mode, words", [
+    ({"USE_XVFB": "1"}, None, "USE_XVFB: não vale numa tarefa"),
+    ({"WORKER_TIMEOUT": "60"}, None, "WORKER_TIMEOUT: não vale numa tarefa"),
+    ({"SCRIPT_URL": "https://x/y.py"}, None, "SCRIPT_URL: não vale numa tarefa"),
+    ({"PATH": "/tmp"}, None, "PATH: variável do sistema"),
+    ({"lote": "1"}, None, "use letras maiúsculas"),
+    ({"LOTE": {"a": 1}}, None, "objeto não vira variável"),
+    ({"LOTE": None}, None, "null só vale"),
+    ({"LOTE": "1"}, "trocar", "use preencher ou substituir"),
+    (["LOTE"], None, "env precisa ser um objeto"),
+])
+def test_task_env_is_validated_without_echoing_values(env, env_mode, words):
+    payload = {**_TASK, "env": env}
+    if env_mode:
+        payload["env_mode"] = env_mode
+    valid, error = validate_payload(payload)
+    assert valid is False and error.startswith("env: ") and words in error, error
+
+
+@pytest.mark.parametrize("mode, lote, fica", [(None, "7", "servidor"), ("substituir", "7", "tarefa")])
+def test_task_env_fills_or_replaces(monkeypatch, mode, lote, fica):
+    monkeypatch.setenv("FICA", "servidor")
+    monkeypatch.setenv("APAGA", "x")
+    payload = {**_TASK, "env": {"LOTE": 7, "FICA": "tarefa", "LIGADO": True}}
+    if mode:
+        payload["env_mode"] = mode
+        payload["env"]["APAGA"] = None
+    env, applied, kept = task_server.task_env(payload)
+    assert env["LOTE"] == lote and env["FICA"] == fica and env["LIGADO"] == "1"
+    assert ("APAGA" in env) == (mode is None)
+    assert os.environ["FICA"] == "servidor" and "LOTE" not in os.environ, "o servidor não muda"
+    assert ("FICA" in kept) == (mode is None) and "LOTE" in applied
+    assert task_server.task_env(_TASK) == (None, [], [])
+
+
+@patch('task_server.threading.Thread')
+@patch('task_server.task_executing', False)
+def test_task_with_env_is_accepted_and_logs_names_only(mock_thread, client, capsys):
+    payload = {**_TASK, "env": {"LOTE": "42", "SENHA_PORTAL": "valor-secreto-123"}}
+    response = client.post('/task', data=json.dumps(payload), content_type='application/json')
+    assert response.status_code == 202
+    out = capsys.readouterr().out
+    assert "Task env: 2 variable(s): LOTE, SENHA_PORTAL" in out
+    assert "valor-secreto-123" not in out and "valor-secreto-123" not in response.get_data(as_text=True)
+    script_env = mock_thread.call_args.kwargs["args"][3]
+    assert script_env["LOTE"] == "42" and script_env["SENHA_PORTAL"] == "valor-secreto-123"
+
+
+@patch('task_server.task_executing', False)
+def test_task_with_bad_env_is_refused(client):
+    response = client.post('/task', data=json.dumps({**_TASK, "env": {"USE_VNC": "1", "SENHA": "nao-mostra"}}),
+                           content_type='application/json')
+    body = response.get_data(as_text=True)
+    assert response.status_code == 400 and "USE_VNC" in body and "nao-mostra" not in body
+    assert task_server.task_executing is False
+
+
+_SERVER_WITH_ENV = """
+import sys, threading
+sys.path.insert(0, {app!r})
+import task_server
+
+def fake_download(url, destination):
+    with open(destination, "w") as f:
+        f.write("import os; print('LOTE=' + os.environ['LOTE'], 'SENHA=' + os.environ['SENHA_PORTAL'], "
+                "'RUN=' + os.environ['WORKER_RUN_ID'][:4])")
+    return True
+
+task_server.download_file = fake_download
+task_server.time.sleep = lambda _s: None
+env, _, _ = task_server.task_env({{"env": {{"LOTE": "42", "SENHA_PORTAL": "valor-secreto-123"}}}})
+threading.Thread(target=task_server.download_and_execute_script,
+                 args=("https://x/{name}", "{name}", None, env), daemon=True).start()
+threading.Event().wait(30)
+"""
+
+
+def test_task_env_reaches_the_script_and_secrets_are_masked(tmp_path):
+    import pathlib
+    app_dir = str(pathlib.Path(task_server.__file__).resolve().parent)
+    name = f"tarefa_env_{tmp_path.name}.py"
+    try:
+        result = subprocess.run([sys.executable, "-c", _SERVER_WITH_ENV.format(app=app_dir, name=name)],
+                                capture_output=True, text=True, timeout=25,
+                                env={**os.environ, "RESOURCE_SUMMARY": "0", "WORKER_TIMEOUT": "20"})
+    finally:
+        pathlib.Path("/tmp", name).unlink(missing_ok=True)
+    assert "LOTE=42" in result.stdout and "SENHA=***" in result.stdout and "RUN=" in result.stdout, result
+    assert "valor-secreto-123" not in result.stdout + result.stderr

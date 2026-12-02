@@ -31,6 +31,8 @@ def load(tmp_path, stage="local"):
     raw = out.read_bytes().split(b"\0")[:-1]
     records = {}
     for item in raw:
+        if item.startswith(b"?"):  # "guarde o valor de antes" (ver test_url_records_remember_*)
+            continue
         name, sep, value = item.decode().partition("=")
         records[name] = value if sep else None
     return rc, records
@@ -252,3 +254,57 @@ def test_url_never_leaves_directly_with_relay_down(env, server, tmp_path, capsys
     env.setenv("EGRESS_PROXY_URL", "socks5://relay:1080")
     assert load(tmp_path, "url")[0] == 78
     assert Handler.hits == [] and "relay" in capsys.readouterr().err
+
+
+# --- WORKER_ENV_REFRESH e "env" das tarefas do standby -----------------------------------------------
+
+def test_url_records_remember_only_what_changes_each_iteration(env, server, tmp_path):
+    """``?NOME`` antes das variáveis de cada iteração (o bash guarda o valor de antes da URL); as que só
+    valem na partida não precisam."""
+    Handler.responses = [(200, b'{"LOTE": "1", "USE_VNC": true, "PJEOFFICE_JAVA_XMX": "512m"}')]
+    env.setenv("WORKER_ENV_URL", f"{server}/env.json")
+    out = tmp_path / "records"
+    assert wenv.main(["load", "--stage", "url", "--out", str(out)]) == 0
+    assert out.read_bytes().split(b"\0")[:-1] == [b"?LOTE", b"LOTE=1", b"USE_VNC=1", b"PJEOFFICE_JAVA_XMX=512m"]
+
+
+def test_refresh_keeps_startup_variables_and_warns_when_they_change(env, server, tmp_path, capsys):
+    Handler.responses = [(200, b'{"LOTE": "2", "USE_VNC": false, "SCREEN_WIDTH": 1366, "WORKER_TIMEOUT": "5m"}')]
+    env.setenv("WORKER_ENV_URL", f"{server}/env.json")
+    env.setenv("USE_VNC", "1")
+    env.setenv("SCREEN_WIDTH", "1366")
+    assert load(tmp_path, "refresh") == (0, {"LOTE": "2", "WORKER_TIMEOUT": "5m"})
+    err = capsys.readouterr().err
+    assert "1 variável(is) que só vale(m) na partida" in err and "USE_VNC" in err and "SCREEN_WIDTH" not in err
+
+
+def test_refresh_follows_the_url_stage_rules(env, server, tmp_path):
+    Handler.responses = [(200, b'{"EGRESS_PROXY_URL": "socks5://relay:1080"}')]
+    env.setenv("WORKER_ENV_URL", f"{server}/env.json")
+    assert load(tmp_path, "refresh") == (78, None)
+
+
+def test_startup_only():
+    assert all(wenv.startup_only(n) for n in ("USE_XVFB", "SCREEN_WIDTH", "VNC_PORT", "PJEOFFICE_JAVA_XMX",
+                                             "WORKER_MODE", "WORKER_LOOP", "LOG_POST_URL", "PREFLIGHT_URLS"))
+    assert not any(wenv.startup_only(n) for n in ("SCRIPT_URL", "WORKER_TIMEOUT", "LOTE", "A1_PFX_URL",
+                                                 "PING_URL", "SCREENSHOT_ON_FAIL"))
+
+
+def test_task_environment(env):
+    environ = {"FICA": "servidor", "APAGA": "x", "PATH": "/usr/bin"}
+    result, applied, kept = wenv.task_environment({"LOTE": 3, "FICA": "t", "VALOR": 1.5}, "", environ)
+    assert result == {"FICA": "servidor", "APAGA": "x", "PATH": "/usr/bin", "LOTE": "3", "VALOR": "1.5"}
+    assert applied == ["LOTE", "VALOR"] and kept == ["FICA"]
+    result, applied, _ = wenv.task_environment({"FICA": "t", "APAGA": None}, "substituir", environ)
+    assert result == {"FICA": "t", "PATH": "/usr/bin"} and environ["APAGA"] == "x"
+    for bad in ({"USE_XVFB": "1"}, {"WORKER_TIMEOUT": "1"}, {"HELPER_URLS": ""}, {"TASK_PAYLOAD_FILE": "/x"},
+                {"WORKER_RESULT_FILE": "/x"}):
+        with pytest.raises(wenv.ConfigError):
+            wenv.task_environment(bad, "", environ)
+
+
+def test_preflight_urls_format():
+    wenv.check_format("PREFLIGHT_URLS", "https://a.jus.br, https://b.gov.br http://c")
+    with pytest.raises(wenv.ConfigError):
+        wenv.check_format("PREFLIGHT_URLS", "a.jus.br")

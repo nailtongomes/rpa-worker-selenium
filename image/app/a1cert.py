@@ -57,6 +57,10 @@ WORK_DIR = Path(os.getenv("A1_WORK_DIR", "/tmp/a1"))
 # Raízes e ACs oficiais da ICP-Brasil (ITI), empacotadas na imagem: raizes.pem + acs.pem
 ICP_BRASIL_DIR = Path(os.getenv("ICP_BRASIL_DIR", "/opt/icp-brasil"))
 
+# Login gov.br com certificado (sso.acesso.gov.br e certificado.sso.acesso.gov.br): padrões de URL do
+# Chrome para install_chrome (ver docs/GOVBR.md)
+GOVBR_URL_PATTERNS = ("[*.]acesso.gov.br",)
+
 # OIDs ICP-Brasil no SubjectAltName (otherName)
 OID_PF_DADOS = "2.16.76.1.3.1"   # nascimento(8) + CPF(11) + NIS(11) + RG...
 OID_PJ_CNPJ = "2.16.76.1.3.3"    # CNPJ(14)

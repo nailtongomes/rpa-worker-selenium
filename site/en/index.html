@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RPA Worker Selenium</title>
+<meta name="description" content="A secure, tested Docker image for automating Brazilian court and government systems that require an A1 digital certificate (ICP-Brasil) or a gov.br login.">
+<link rel="alternate" hreflang="pt-BR" href="../">
+<link rel="alternate" hreflang="en" href="./">
+<meta property="og:title" content="RPA Worker Selenium">
+<meta property="og:description" content="Docker image for automating Brazilian court and government systems, with A1 certificates and gov.br.">
+<meta property="og:type" content="website">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#">rpa-worker-selenium</a>
+    <nav class="links" aria-label="Sections">
+      <a class="section" href="#features">Features</a>
+      <a class="section" href="#security">Security</a>
+      <a class="section" href="#start">Usage</a>
+      <a class="section" href="https://github.com/nailtongomes/rpa-worker-selenium">GitHub</a>
+      <a class="lang" href="../" hreflang="pt-BR" lang="pt-BR">Português</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<div class="wrap hero">
+  <p class="eyebrow">Docker image · open source (MIT)</p>
+  <h1>Production-ready automation for Brazilian court and government systems</h1>
+  <p class="lead">A secure, tested Docker image for running bots (RPA) against systems that require an
+    <strong>A1 digital certificate (ICP-Brasil)</strong> or a <strong>gov.br login</strong>: real browsers with a screen,
+    PJeOffice, document signing and everything operations need to run unattended on a server.</p>
+  <div class="actions">
+    <a class="btn primary" href="#start">Get started</a>
+    <a class="btn" href="https://github.com/nailtongomes/rpa-worker-selenium">View on GitHub</a>
+  </div>
+  <pre class="pull"><code>docker pull ghcr.io/nailtongomes/rpa-worker-selenium:latest</code></pre>
+</div>
+
+<section id="problem">
+  <div class="wrap">
+    <h2>The problem</h2>
+    <p class="intro">Automating PJe, e-SAJ, eproc, court portals and gov.br services looks simple until it reaches a
+      server. Every hand-built machine becomes a source of failures that are hard to reproduce.</p>
+    <div class="problem">
+      <div class="card"><h3>A certificate in the browser</h3><p>The A1 certificate must be in Chrome and Firefox, picked
+        without a dialog, with the right ICP-Brasil chain, and its password must never leak into logs or command lines.</p></div>
+      <div class="card"><h3>A real browser</h3><p>Many systems only work with a windowed (not headless) browser,
+        PJeOffice running alongside, and a way to see the screen when something goes wrong.</p></div>
+      <div class="card"><h3>Logins with human steps</h3><p>gov.br two-step verification, captchas and confirmations: the
+        bot has to ask for help and carry on, not fail silently.</p></div>
+      <div class="card"><h3>Predictable operations</h3><p>Pinned versions, tests before every release, a deadline for each
+        run, logs without secrets and the cause of every failure, on one machine or dozens.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <h2>Features</h2>
+    <p class="intro">Everything beyond the essentials is optional and off by default. You turn on what you need with
+      environment variables, without changing the image.</p>
+    <div class="grid">
+      <div class="card">
+        <h3>Real browsers, with a screen</h3>
+        <ul>
+          <li>Chrome and Firefox with Selenium and SeleniumBase (including UC mode)</li>
+          <li>Xvfb + OpenBox: a real window on a headless server</li>
+          <li>noVNC to watch and control the browser live</li>
+          <li>Brazilian fonts, language and time zone, locked by tests</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>A1 digital certificate</h3>
+        <ul>
+          <li>Automatic certificate selection in Chrome, UC and Firefox (mTLS)</li>
+          <li>PJeOffice Pro in the image, with a signing test</li>
+          <li><code>.p7s</code> (CAdES) and PDF (PAdES) signatures</li>
+          <li>Chain checked up to the official ICP-Brasil roots (ITI)</li>
+        </ul>
+        <p class="more"><a href="https://github.com/nailtongomes/rpa-worker-selenium/blob/main/docs/A1_CERTIFICATE_GUIDE.md">A1 certificate guide (Portuguese)</a></p>
+      </div>
+      <div class="card" id="govbr">
+        <h3>gov.br login</h3>
+        <ul>
+          <li>With the A1 certificate: no password, no code</li>
+          <li>With CPF and password: a person types the gov.br app code through noVNC</li>
+          <li>Alerts on Slack, Google Chat or n8n when the bot needs help</li>
+        </ul>
+        <p class="more"><a href="https://github.com/nailtongomes/rpa-worker-selenium/blob/main/docs/GOVBR.md">gov.br guide (Portuguese)</a></p>
+      </div>
+      <div class="card">
+        <h3>Run modes</h3>
+        <ul>
+          <li>Single run, loop with an interval, or task server (standby)</li>
+          <li>Per-run deadline, graceful stop and container recycling</li>
+          <li>Variables from validated JSON (file, variable or URL, also on every iteration)</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Observability</h3>
+        <ul>
+          <li>Cause of every run's end and the script's result</li>
+          <li><code>status.json</code>, per-run ping and the log sent at the end</li>
+          <li>Screenshots of failures and CPU and memory use per run</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Ready before it works</h3>
+        <ul>
+          <li>Preflight: memory, disk, <code>/dev/shm</code>, clock, browsers, A1 and relay</li>
+          <li>Do the systems answer from here? DNS, TLS (ICP-Brasil certificate) and HTTP</li>
+          <li>amd64 and arm64 (Graviton, Ampere), same contract</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="security">
+  <div class="wrap">
+    <h2>Security</h2>
+    <p class="intro">The image handles sensitive data: lawyers' and companies' certificates, passwords and case files.
+      The rules below apply across the code and are checked by tests.</p>
+    <div class="grid two">
+      <div class="card"><h3>Secrets out of logs</h3><p>Certificate, relay and VNC passwords never go to logs, command
+        lines or <code>repr</code>. Tokens in URLs are masked, and everything that leaves the container (log, status)
+        goes through a secret mask.</p></div>
+      <div class="card"><h3>Verified script</h3><p>The downloaded script can be checked against a SHA-256
+        (<code>SCRIPT_SHA256</code>): a wrong hash does not run. Invalid configuration stops the container before
+        anything runs.</p></div>
+      <div class="card"><h3>Controlled egress</h3><p>Optional egress relay: with it, all traffic (browsers, Python, Java,
+        DNS) leaves through a single path, and nothing leaves directly if the relay goes down. WebRTC and QUIC are blocked.</p></div>
+      <div class="card"><h3>Tested releases</h3><p>Each release is published only after a quality gate run on the image
+        itself: A1 with mTLS, relay, browsers, PJeOffice and the image contract. Every version has a digest and a rollback
+        command.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="start">
+  <div class="wrap">
+    <h2>Quick start</h2>
+    <div class="steps">
+      <div>
+        <h3>Run a script once</h3>
+        <pre><code>docker run --rm --shm-size=2g \
+  -e SCRIPT_URL=https://example.com/my_bot.py \
+  -e USE_XVFB=1 \
+  ghcr.io/nailtongomes/rpa-worker-selenium:latest</code></pre>
+      </div>
+      <div>
+        <h3>With an A1 certificate (password from a file)</h3>
+        <pre><code>docker run --rm --shm-size=2g -e USE_XVFB=1 \
+  -e A1_PFX_PATH=/run/secrets/a1.pfx -v "$PWD/a1.pfx:/run/secrets/a1.pfx:ro" \
+  -e A1_PFX_PASSWORD_FILE=/run/secrets/password -v "$PWD/password.txt:/run/secrets/password:ro" \
+  ghcr.io/nailtongomes/rpa-worker-selenium:latest python /app/a1_check.py</code></pre>
+      </div>
+      <div>
+        <h3>Worker in a loop, watching the browser through noVNC</h3>
+        <pre><code>docker run -d --restart unless-stopped --shm-size=2g \
+  -e WORKER_LOOP=1 -e SCRIPT_URL=https://example.com/my_bot.py \
+  -e USE_XVFB=1 -e USE_OPENBOX=1 -e USE_VNC=1 -e USE_NOVNC=1 -p 127.0.0.1:6080:6080 \
+  ghcr.io/nailtongomes/rpa-worker-selenium:latest</code></pre>
+      </div>
+      <p>Ready-made recipes (compose, shutup-and-run, ARM server, egress through the client's internet) are in the
+        <a href="https://github.com/nailtongomes/rpa-worker-selenium/tree/main/recipes">recipes directory</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section id="version">
+  <div class="wrap">
+    <h2>Current version</h2>
+    <div class="version">
+      <div class="card"><dl>
+        <dt>Release</dt><dd><a href="{{RELEASE_URL}}">{{RELEASE_TAG}}</a></dd>
+        <dt>Published</dt><dd>{{RELEASE_DATE}}</dd>
+      </dl></div>
+      <div class="card"><dl>
+        <dt>Chrome and ChromeDriver</dt><dd>{{CHROME_VERSION}}</dd>
+        <dt>Firefox ESR and GeckoDriver</dt><dd>{{FIREFOX_VERSION}} · {{GECKODRIVER_VERSION}}</dd>
+        <dt>SeleniumBase</dt><dd>{{SELENIUMBASE_VERSION}}</dd>
+      </dl></div>
+      <div class="card"><dl>
+        <dt><code>:latest</code> digest (amd64)</dt><dd class="digest"><code>{{LATEST_DIGEST}}</code></dd>
+        <dt>ARM64</dt><dd><code>:latest-arm64</code></dd>
+      </dl></div>
+    </div>
+  </div>
+</section>
+
+<section id="docs">
+  <div class="wrap">
+    <h2>Documentation</h2>
+    <div class="grid">
+      <div class="card"><h3><a href="https://github.com/nailtongomes/rpa-worker-selenium#readme">README</a></h3><p>Every
+        environment variable, run mode and the image contract (Portuguese).</p></div>
+      <div class="card"><h3><a href="https://github.com/nailtongomes/rpa-worker-selenium/blob/main/docs/EGRESS_RELAY.md">Egress relay</a></h3><p>Leave
+        through the client's internet, with everything on a single path (Portuguese).</p></div>
+      <div class="card"><h3><a href="https://github.com/nailtongomes/rpa-worker-selenium/releases">Releases</a></h3><p>What
+        changed in each version, digests and rollback commands.</p></div>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p>Independent project, not affiliated with CNJ, any court, gov.br or ITI. PJe, e-SAJ, eproc and gov.br are
+      mentioned only to describe compatibility.</p>
+    <p>MIT license · page updated {{BUILT_AT}}</p>
+  </div>
+</footer>
+</body>
+</html>

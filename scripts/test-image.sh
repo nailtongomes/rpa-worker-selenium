@@ -632,6 +632,39 @@ PY
     return "$ok"
 }
 
+scenario_env_refresh_and_targets() {
+    # 1) Loop com WORKER_ENV_URL + WORKER_ENV_REFRESH=1: a URL muda a cada download (lote 1, JSON inválido, lote 3).
+    #    A iteração 2 não roda (exit 78), a 3 roda com o lote novo e WORKER_MAX_ITERATIONS=3 encerra com 0.
+    # 2) preflight com PREFLIGHT_URLS: um sistema local responde (ok), outro não (só aviso, exit 0).
+    local log="$RESULTS/logs/env-refresh.log" rc ok=0 first third
+    first="{\"SCRIPT_URL\": \"${FIXTURE_URL}/job_env.py\", \"LOTE\": 1}"
+    third="{\"SCRIPT_URL\": \"${FIXTURE_URL}/job_env.py\", \"LOTE\": 3}"
+    run_in_image -e WORKER_LOOP=1 -e WORKER_MAX_ITERATIONS=3 -e WORKER_RESTART_DELAY=1 -e RESOURCE_SUMMARY=0 \
+        -e WORKER_ENV_URL="http://127.0.0.1:8769/lote.json?token=SEGREDO-LOTE" -e WORKER_ENV_REFRESH=1 \
+        --entrypoint bash "$IMAGE" -c "python3 /repo/tests/image/fixtures/env_sequence_server.py 8769 \
+'$first' '{\"LOTE\": ' '$third' >/dev/null 2>&1 & $WITH_FIXTURES" _ > "$log" 2>&1
+    rc=$?
+    grep -E "JOB-ENV xvfb|🧩|skipping|♻️" "$log"
+    [ "$rc" -eq 0 ] || { echo "exit code do loop: $rc (esperado 0, reciclado depois de 3 iterações)"; ok=1; }
+    grep -q "lote=1 " "$log" && grep -q "lote=3 " "$log" || { echo "o lote não mudou entre as iterações"; ok=1; }
+    [ "$(grep -c "JOB-ENV xvfb" "$log")" -eq 2 ] || { echo "a iteração com JSON inválido rodou"; ok=1; }
+    grep -q "skipping this iteration (exit 78)" "$log" || { echo "JSON inválido não pulou a iteração"; ok=1; }
+    if grep -q "SEGREDO-LOTE" "$log"; then echo "URL com token apareceu no log"; ok=1; fi
+
+    log="$RESULTS/logs/preflight-urls.log"
+    run_in_image -e PREFLIGHT_URLS="http://127.0.0.1:8770/?token=SEGREDO-SITE http://127.0.0.1:9/" \
+        --entrypoint bash "$IMAGE" -c "python3 -m http.server 8770 -d /tmp >/dev/null 2>&1 & sleep 1; \
+python /app/preflight.py --browsers none --clock-url off --a1 off --egress off --json /results/preflight-urls.json" \
+        > "$log" 2>&1
+    rc=$?
+    grep -E "sistema" "$log"
+    [ "$rc" -eq 0 ] || { echo "preflight: exit $rc (sistema fora do ar é só aviso)"; ok=1; }
+    grep -q "✅ sistema http://127.0.0.1:8770/?token=\*\*\*: .*HTTP 200" "$log" || { echo "sistema local não respondeu"; ok=1; }
+    grep -q "⚠️  sistema http://127.0.0.1:9/: não respondeu" "$log" || { echo "sistema fora do ar sem aviso"; ok=1; }
+    if grep -q "SEGREDO-SITE" "$log" "$RESULTS/preflight-urls.json"; then echo "token da URL no relatório"; ok=1; fi
+    return "$ok"
+}
+
 scenario_deadline_enforce() {
     # Execução única com WORKER_DEADLINE_ENFORCE=1 e WORKER_DEADLINE_SECS=20: a própria imagem manda o SIGTERM no
     # prazo (contado da partida), o script salva e sai, e o container sai com 124 (como o timeout do loop)
@@ -936,6 +969,7 @@ SCENARIOS=(
     "loop sem trabalho (WORKER_IDLE_EXIT_CODE) - espera dobra e docker stop envia o log:scenario_loop_idle_and_stop"
     "prazo da execução (WORKER_EXEC_DEADLINE, WORKER_RUN_ID) e reciclagem do loop (WORKER_MAX_ITERATIONS):scenario_deadline_and_recycle"
     "variáveis por JSON (WORKER_ENV_JSON + WORKER_ENV_URL, preencher), segredos mascarados, causa e retorno; inválido sai com 78:scenario_env_json"
+    "WORKER_ENV_URL a cada iteração (WORKER_ENV_REFRESH, JSON inválido pula) e sistemas no preflight (PREFLIGHT_URLS):scenario_env_refresh_and_targets"
     "prazo aplicado na execução única (WORKER_DEADLINE_ENFORCE) - SIGTERM no prazo, exit 124:scenario_deadline_enforce"
     "docker stop com WORKER_STOP_GRACE - script avisado com o display de pé, exit WORKER_STOP_EXIT_CODE:scenario_graceful_stop"
     "execução única com SCRIPT_URL:scenario_single_run_ok"

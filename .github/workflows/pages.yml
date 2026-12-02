@@ -1,0 +1,60 @@
+name: Pages (project site)
+
+# Publishes site/ to GitHub Pages: on changes to the site (or to the versions it shows) on main,
+# after every successful release (to refresh the "current version" block) and on demand.
+# Needs Settings > Pages > Source: "GitHub Actions" (once).
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "scripts/build-site.py"
+      - "Dockerfile.trixie"
+      - ".github/workflows/pages.yml"
+  workflow_run:
+    workflows: ["Release (build, test, push to GHCR)"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+
+      - name: Build site (versions from Dockerfile.trixie, latest release from the API)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/build-site.py --out _site
+
+      - name: Upload site
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

@@ -12,23 +12,24 @@ set -e
 # relay. WORKER_ENV_GIVEN: names already set (docker run -e, then each source), which
 # WORKER_ENV_MODE=preencher (the default) never overrides. An invalid JSON stops the container (78).
 WORKER_ENV_GIVEN=" $(compgen -e | tr '\n' ' ')"
+# WORKER_ENV_REFRESH=1: what each variable the URL changes was before it ("=value", or "" = unset),
+# kept only in this shell's memory; each iteration goes back to it before the new JSON
+declare -A WORKER_ENV_BASE=()
+WORKER_ENV_GIVEN_URL=""
 
-# $1 = local | url. Applies the NUL-separated records written by worker_env.py ("NAME=value" sets,
-# "NAME" unsets); the content is never sourced or evaluated.
-worker_env_load() {
-    local stage="$1" records record name rc=0
-    if [ "$stage" = "local" ]; then
-        [ -n "${WORKER_ENV_JSON:-}" ] || [ -n "${WORKER_ENV_FILE:-}" ] || return 0
-    else
-        [ -n "${WORKER_ENV_URL:-}" ] || [ -n "${WORKER_ENV_URL_FILE:-}" ] || return 0
-    fi
-    records="$(mktemp)"
-    WORKER_ENV_GIVEN="${WORKER_ENV_GIVEN}" python /app/worker_env.py load --stage "$stage" --out "$records" || rc=$?
-    if [ "$rc" -ne 0 ]; then
-        rm -f "$records"
-        return "$rc"
-    fi
+# Applies the NUL-separated records written by worker_env.py: "NAME=value" sets, "NAME" unsets,
+# "?NAME" remembers the value before the URL (WORKER_ENV_BASE). Never sourced or evaluated.
+worker_env_apply() {
+    local records="$1" record name
     while IFS= read -r -d '' record; do
+        if [[ "$record" == \?* ]]; then
+            name="${record#\?}"
+            [[ "$name" =~ ^[A-Z][A-Z0-9_]*$ ]] || continue
+            if [ -z "${WORKER_ENV_BASE[$name]+x}" ]; then
+                if [ -n "${!name+x}" ]; then WORKER_ENV_BASE[$name]="=${!name}"; else WORKER_ENV_BASE[$name]=""; fi
+            fi
+            continue
+        fi
         name="${record%%=*}"
         [[ "$name" =~ ^[A-Z][A-Z0-9_]*$ ]] || continue
         if [[ "$record" == *=* ]]; then
@@ -38,6 +39,34 @@ worker_env_load() {
         fi
         WORKER_ENV_GIVEN+="${name} "
     done < "$records"
+}
+
+# $1 = local | url | refresh (see worker_env.py)
+worker_env_load() {
+    local stage="$1" records rc=0 given="${WORKER_ENV_GIVEN}" name
+    if [ "$stage" = "local" ]; then
+        [ -n "${WORKER_ENV_JSON:-}" ] || [ -n "${WORKER_ENV_FILE:-}" ] || return 0
+    else
+        [ -n "${WORKER_ENV_URL:-}" ] || [ -n "${WORKER_ENV_URL_FILE:-}" ] || return 0
+    fi
+    # The refresh decides against the names set before the URL: what the URL itself set may change
+    [ "$stage" = "refresh" ] && given="${WORKER_ENV_GIVEN_URL}"
+    records="$(mktemp)"
+    WORKER_ENV_GIVEN="$given" python /app/worker_env.py load --stage "$stage" --out "$records" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        rm -f "$records"
+        return "$rc"
+    fi
+    if [ "$stage" = "refresh" ]; then
+        for name in "${!WORKER_ENV_BASE[@]}"; do
+            if [[ "${WORKER_ENV_BASE[$name]}" == =* ]]; then
+                export "${name}=${WORKER_ENV_BASE[$name]#=}"
+            else
+                unset "$name"
+            fi
+        done
+    fi
+    worker_env_apply "$records"
     rm -f "$records"
 }
 
@@ -100,6 +129,10 @@ export WORKER_DEADLINE_ENFORCE=${WORKER_DEADLINE_ENFORCE:-0}
 # The script may write a small JSON here (counts, ids...): it goes to status.json (ultima.retorno)
 # and to the POST at the end (retorno). Removed before each run.
 export WORKER_RESULT_FILE=${WORKER_RESULT_FILE:-/app/tmp/retorno.json}
+
+# Loop mode with WORKER_ENV_URL: 1 = download it again before each iteration (from the second on);
+# the variables go back to what they were before the URL, then the new JSON (see worker_env.py)
+export WORKER_ENV_REFRESH=${WORKER_ENV_REFRESH:-0}
 
 # Run /app/preflight.py after the services start and stop the container if it fails
 # (off by default). PREFLIGHT_ARGS: extra options, e.g. "--browsers chrome --url https://...".
@@ -1261,8 +1294,19 @@ execute_with_loop() {
             continue
         fi
 
-        echo "$(log_timestamp) 🚀 Starting iteration #${iteration}..."
         local began exit_code=0 idle="" deadline="" timeout_secs recycle
+        if [ "${iteration}" -gt 1 ] && ! refresh_env_url; then
+            began=$(date +%s)
+            export_run_info "${iteration}" "$began" ""
+            after_execution 78 "$began"
+            iteration=$((iteration + 1))
+            echo "$(log_timestamp) 💤 Trying WORKER_ENV_URL again in ${WORKER_RESTART_DELAY}s..."
+            worker_status fase=esperando "proxima_em=@in:${WORKER_RESTART_DELAY}"
+            run_child sleep "${WORKER_RESTART_DELAY}" || true
+            continue
+        fi
+
+        echo "$(log_timestamp) 🚀 Starting iteration #${iteration}..."
         began=$(date +%s)
         timeout_secs="$(duration_secs "${WORKER_TIMEOUT}")"
         if [ -n "$timeout_secs" ]; then
@@ -1386,6 +1430,7 @@ load_env_url() {
     [ -n "${WORKER_ENV_URL:-}" ] || [ -n "${WORKER_ENV_URL_FILE:-}" ] || return 0
     local post_before=0 status_before="${WORKER_STATUS}" rc=0
     log_post_enabled && post_before=1
+    WORKER_ENV_GIVEN_URL="${WORKER_ENV_GIVEN}"
     echo "$(log_timestamp) 🧩 Downloading variables from WORKER_ENV_URL..."
     worker_env_load url || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -1399,6 +1444,20 @@ load_env_url() {
     fi
     if [ "${status_before}" != "1" ] && [ "${WORKER_STATUS}" = "1" ]; then
         worker_status --init "modo=${WORKER_RUN_MODE}" fase=iniciando
+    fi
+}
+
+# WORKER_ENV_REFRESH=1 (loop): WORKER_ENV_URL again before an iteration. Fails (invalid JSON, URL
+# down): returns non-zero and the iteration does not run (exit 78, causa config_invalida); the
+# variables stay as in the last good JSON.
+refresh_env_url() {
+    [ "${WORKER_ENV_REFRESH}" = "1" ] || return 0
+    [ -n "${WORKER_ENV_URL:-}" ] || [ -n "${WORKER_ENV_URL_FILE:-}" ] || return 0
+    local rc=0
+    worker_env_load refresh || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "$(log_timestamp) ❌ WORKER_ENV_URL invalid or unavailable: skipping this iteration (exit 78)"
+        return 78
     fi
 }
 

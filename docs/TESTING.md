@@ -25,7 +25,9 @@ SIGTERM, espera sem trabalho, POST no fim), `worker_events` (status.json, ping, 
 `handoff` (ajuda humana: aviso, botões, arquivo, prazo, exit code, status.json, URL fora do log),
 `browser_stability` (classificação das falhas, servidor de falhas controladas, cgroup, `/proc`, porta do driver),
 Dockerfile x `.dockerignore` x build-args (SeleniumBase fixo, policy de pop-ups, drivers do SeleniumBase = ChromeDriver da imagem), `script_downloader` (com servidor
-HTTP local), `task_server`, `smoke_test`, exemplos de compose, scripts `.sh` e **as regras
+HTTP local), `task_server` (inclusive o `"env"` por tarefa), `worker_env` (JSON de variáveis, atualização por
+iteração), `preflight` (sistemas por `PREFLIGHT_URLS`, com HTTPS de uma AC de teste e um relay CONNECT local),
+a página do projeto (`test_site.py`: PT/EN com a mesma estrutura, links, sem JavaScript), `smoke_test`, exemplos de compose, scripts `.sh` e **as regras
 dos workflows** (`test_workflows.py`): o release só faz push depois do portão, CI/nightly
 constroem com as mesmas flags do release e não existe `|| exit 0` em nenhum workflow.
 
@@ -61,6 +63,7 @@ Cenários (cada um é um `docker run` separado; qualquer falha => exit 1):
 | preflight na partida | `PREFLIGHT_ON_START=1`: preflight ok deixa o script rodar; preflight falhando (A1 que não existe) para o container com exit 1 sem rodar o script |
 | prazo da execução e reciclagem do loop | Loop com `WORKER_TIMEOUT=10m` e `WORKER_MAX_ITERATIONS=2`: cada iteração lê pelo `worker_time.py` a sua iteração, um `WORKER_RUN_ID` novo e o prazo (início + 600 s); depois da 2ª o container sai sozinho com exit 0. |
 | variáveis por JSON, segredos, causa e retorno | `WORKER_ENV_JSON` em base64 (com uma senha e o prazo) + `WORKER_ENV_URL` baixada na partida (com o `SCRIPT_URL`, `LOG_POST_URL` e `WORKER_STATUS=1`) e `-e USE_XVFB=0`: no modo `preencher` o `docker run` vence, o script vê as variáveis mas não o JSON, imprime a senha e grava o retorno; no POST e no `status.json` a senha vira `***`, com `causa` e `retorno`. JSON inválido e URL fora do ar: exit 78 sem rodar nada. |
+| `WORKER_ENV_URL` a cada iteração e sistemas no preflight | Loop com `WORKER_ENV_REFRESH=1` e uma URL que muda a cada download (lote 1, JSON inválido, lote 3): a iteração 2 não roda (exit 78), a 3 recebe o lote novo e `WORKER_MAX_ITERATIONS=3` encerra com 0; token da URL fora do log. `preflight.py` com `PREFLIGHT_URLS`: um sistema local responde (✅ HTTP 200, token mascarado) e outro fora do ar só gera aviso (exit 0). |
 | prazo aplicado na execução única | `WORKER_DEADLINE_ENFORCE=1` e `WORKER_DEADLINE_SECS=20`: a imagem manda o SIGTERM no prazo, o script salva e sai, e o container sai com 124. |
 | docker stop com aviso ao script | Execução única com `WORKER_STOP_GRACE=8`, `WORKER_STOP_EXIT_CODE=143` e `WORKER_DEADLINE_SECS=15m`: no `docker stop` o script recebe o SIGTERM com o Xvfb de pé, termina sozinho (passando pelo medidor de recursos), e o container sai com 143. O prazo é a partida do container + 15 min. |
 | fim do container: log, telas, ping e status | Execução única que falha (exit 3), com `LOG_POST_URL` (token no caminho e na query), `LOG_POST_FULL=1`, `SCREENSHOT_ON_FAIL=1`, `PING_URL` e `WORKER_STATUS=1`, conferido num receptor dentro do container (`fixtures/log_receiver.py`). O exit code continua 3. Os pings são `/start` e `/3`. O POST multipart traz: no campo `dados`, as últimas linhas, `motivo` "falha", o resumo de recursos e o `status` (contadores e partida do Xvfb); o `worker.txt` completo; e as telas em JPEG. Nenhum segredo das URLs aparece no log. |
