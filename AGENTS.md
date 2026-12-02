@@ -47,7 +47,7 @@ Para conferir se uma mudança alterou o contrato, compare snapshots
 | `image/app/a1cert.py` | certificado A1: abrir `.pfx`, NSS do Chrome/Firefox, policy, `.p7s`, PAdES, limpeza |
 | `image/app/a1_check.py`, `a1_testkit.py` | verificador do A1 e ferramentas de teste (ICP de teste, servidor mTLS local) |
 | `image/app/egress_proxy.py`, `egress_check.py`, `egress_testkit.py` | relay de saída: repassador local + config de browsers/Python/Java, verificador e relay de referência/teste |
-| `image/app/preflight.py` | "o worker está pronto?": browsers + `a1_check` + `egress_check` num JSON |
+| `image/app/preflight.py` | "o worker está pronto?": browsers + `a1_check` + `egress_check` num JSON; `PREFLIGHT_URLS` confere sistemas sem browser (DNS, TLS/ICP-Brasil, HTTP; só avisos) |
 | `image/app/resource_usage.py` | CPU/memória de cada execução pelo cgroup (média, p95, pico, sugestão de reserva) e por grupo de processos pelo `/proc` (Chrome, PJeOffice, Xvfb, script...); o entrypoint e o standby rodam o script através dele (`RESOURCE_SUMMARY=1`); `report` junta `/app/logs/resources.jsonl` |
 | `image/app/worker_events.py` | o que aconteceu, para quem acompanha de fora (tudo opcional): `status.json` (`WORKER_STATUS=1`), ping por execução (`PING_URL`), telas da falha (`SCREENSHOT_ON_FAIL=1`) e POST do log no fim do container (`LOG_POST_URL`) |
 | `image/app/handoff.py` | ajuda humana pelo noVNC (desligada sem `HANDOFF_URL`): `pedir_ajuda()`/`exigir_ajuda()` avisam por POST, mostram "Concluí"/"Não consigo" (xmessage) no display do VNC e esperam o script, o botão, o arquivo `/app/tmp/ajuda-concluida` ou o prazo |
@@ -66,11 +66,13 @@ Para conferir se uma mudança alterou o contrato, compare snapshots
 | `examples/server/` | N workers num servidor: compose com 4 workers + `workers.sh` (docker run) |
 | `examples/compose/` | compose de worker, standby, debug (VNC) e Caddy |
 | `examples/scripts/` | scripts de exemplo (não vão para a imagem) |
-| `docs/` | guias de uso; `docs/baseline/` tem a foto da imagem de produção |
-| `scripts/` | `test-image.sh` (portão), `run-recipe.py` (roda uma receita do shutup-and-run com o Docker local), `image-snapshot.sh`, `release-notes.sh` (notas do GitHub Release) e `update-icp-brasil.py` |
+| `docs/` | guias de uso (inclusive `GOVBR.md`, login gov.br); `docs/baseline/` tem a foto da imagem de produção |
+| `site/` | página do projeto no GitHub Pages (PT em `index.html`, EN em `en/`), HTML/CSS sem JavaScript nem recursos externos; o bloco "versão atual" é preenchido no build |
+| `scripts/` | `test-image.sh` (portão), `run-recipe.py` (roda uma receita do shutup-and-run com o Docker local), `image-snapshot.sh`, `release-notes.sh` (notas do GitHub Release), `update-icp-brasil.py` e `build-site.py` (monta a página: versões do Dockerfile + último release) |
 | `.github/workflows/ci.yml` | CI de PR: unit tests + build igual ao release + `test-image.sh` |
 | `.github/workflows/build-push-ghcr.yml` | release: build → `test-image.sh` → push para o GHCR |
 | `.github/workflows/nightly.yml` | build diário sem cache + `test-image.sh` + relatório de drift |
+| `.github/workflows/pages.yml` | publica `site/` no GitHub Pages (push em `site/**` na `main`, depois de cada release e manual) |
 | `.github/dependabot.yml` | PR semanal agrupado atualizando as GitHub Actions |
 
 ## Como fazer mudanças comuns
@@ -201,7 +203,12 @@ antes dos padrões (um padrão derivado segue o JSON); a URL só depois de `setu
 antes de qualquer download e serviço. O bash só faz `export`/`unset` dos registros NUL que o Python valida: nunca
 `source`/`eval` do conteúdo. Valores nunca vão para o log nem para disco. JSON inválido ou URL fora do ar param o
 container com 78: nunca rode com parte da configuração. Variável nova da imagem com formato fixo: acrescente em
-`FORMATS`; variável que a partida usa antes da URL: em `LOCAL_ONLY_*` (ou trate em `load_env_url`).
+`FORMATS`; variável que a partida usa antes da URL: em `LOCAL_ONLY_*` (ou trate em `load_env_url`); variável que
+só vale na partida: em `STARTUP_*` (a atualização por iteração não a muda e a tarefa do standby a recusa).
+`WORKER_ENV_REFRESH=1` baixa a URL antes de cada iteração do loop (a partir da segunda): volta ao ambiente de antes
+da URL (`WORKER_ENV_BASE`, só na memória do bash, registros `?NOME`) e aplica o JSON novo; falha pula a iteração
+(78), nunca derruba o loop. O `"env"` do `POST /task` usa `worker_env.task_environment` e vai só para o
+`Popen` do script (o servidor não muda), com a saída do script mascarada pelos segredos dele.
 
 **Segredos, causa e retorno (`worker_events.py`):** tudo o que sai (POST, `status.json`) passa por `mask` (nomes de
 segredo, URLs com token, `<NOME>_FILE`, `WORKER_MASK_VARS`). `causa` é a tradução do exit code; o `motivo` do POST e
@@ -214,6 +221,11 @@ o `resultado` do status ficam como eram (painéis dependem deles). `WORKER_RESUL
 depois de reconectar e de fechar a aba), não na imagem: decisão do mantenedor. `tests/image/test_downloads.py` confere
 o problema e o contorno, lendo o snippet de `docs/DOWNLOADS.md`. Se ficar vermelho, a mensagem diz se o problema
 sumiu (atualize o guia e o teste) ou se o contorno quebrou (não publique).
+
+**Página do projeto (`site/`):** PT e EN com a mesma estrutura (mesmos `id`, cartões e blocos de código), travada
+em `tests/unit/test_site.py`, assim como os links (arquivos que existem no repositório) e a ausência de JavaScript,
+recursos externos e dados pessoais. Funcionalidade nova que mereça destaque entra nas duas línguas. Nada de
+afirmar o que a imagem não faz: a página descreve o que o portão testa.
 
 **PJeOffice:** o launcher original (`/opt/pjeoffice/pjeoffice-pro.sh`) nunca é alterado. `PJEOFFICE_JAVA_XMX`
 roda uma cópia ao lado dele (`.pjeoffice-xmx.sh`, que acha o jar pelo próprio diretório) com só o `-Xmx`
@@ -351,5 +363,9 @@ noVNC → VNC) devem checar a dependência e pular com aviso, não falhar.
   inválido = exit 78), segredos mascarados no POST e no `status.json` (`WORKER_MASK_VARS`), `causa` do exit code
   (status, ping `{causa}`, POST), retorno do script (`WORKER_RESULT_FILE`) e prazo aplicado na execução única
   (`WORKER_DEADLINE_ENFORCE`).
+- [x] **Página, gov.br e configuração por iteração:** página do projeto no GitHub Pages em PT/EN (`site/`,
+  `pages.yml`, versão atual preenchida no build), guia gov.br (`docs/GOVBR.md`, `a1cert.GOVBR_URL_PATTERNS`, script
+  modelo), sistemas no preflight (`PREFLIGHT_URLS`), `WORKER_ENV_URL` a cada iteração (`WORKER_ENV_REFRESH`) e
+  `"env"` por tarefa no standby.
 - [ ] **Fase 3:** alinhar `requirements.txt` com o que de fato roda (`cryptography`, `psutil`,
   `oscrypto`); revisar `set -e` x falha no download do profile.

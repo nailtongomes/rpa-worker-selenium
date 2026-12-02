@@ -19,6 +19,11 @@ Junta três verificações (cada uma também existe sozinha):
                 (/app/pjeoffice_check.py: o botão "Testar" da página local).
   3. egress     /app/egress_check.py, se houver EGRESS_PROXY_URL (ou --egress on).
 
+Sistemas que o worker usa (PREFLIGHT_URLS ou --target, opcional): para cada URL, DNS, conexão,
+TLS (quem emitiu o certificado do site, se o sistema confia nele, se é da ICP-Brasil e quando vence)
+e a resposta HTTP, sem abrir browser. Só avisos, como o ambiente. Com o relay de saída configurado,
+tudo passa por ele (o DNS também é resolvido lá); sem o relay ligado, a conferência não sai direto.
+
 Cada browser/URL tem uma nova tentativa: abrir só na segunda vira aviso (máquina com
 pouca CPU), não falha.
 
@@ -33,6 +38,8 @@ Opções:
     --egress auto|on|off             padrão auto
     --url URL               (repetível) URL que o worker precisa alcançar
     --insecure              aceita certificado TLS inválido (relay de teste, homologação)
+    --target URL            (repetível) sistema a conferir sem browser (soma com PREFLIGHT_URLS:
+                            URLs separadas por vírgula ou espaço)
     --clock-url URL         servidor para conferir o relógio (padrão PREFLIGHT_CLOCK_URL ou
                             https://www.google.com/generate_204; "off" não confere)
 """
@@ -47,6 +54,8 @@ import json
 import os
 import platform
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -55,6 +64,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -75,6 +85,8 @@ MEMORY_MIN_PJEOFFICE = 2 * GB  # browsers + PJeOffice (pico medido ~1,1 GB)
 BROWSER_MEMORY = 1 * GB     # o que sobra do container para Chrome/Xvfb/script além do Java do PJeOffice
 CLOCK_MAX_SKEW = 30         # segundos; TLS tolera mais, mas tokens e códigos de login não
 CLOCK_URL = "https://www.google.com/generate_204"
+TARGET_TIMEOUT = 15         # segundos por etapa (conexão, TLS, resposta)
+CERT_EXPIRY_WARN = 15       # dias: certificado do site perto de vencer
 
 
 def _has_display() -> bool:
@@ -264,6 +276,166 @@ def clock_offset(url: str, timeout: float = 10) -> tuple:
     return (sent + received) / 2 - server, received - sent
 
 
+# --- sistemas que o worker usa (PREFLIGHT_URLS / --target) ------------------------------------
+
+def parse_targets(text: str) -> list:
+    """URLs separadas por vírgula ou espaço (PREFLIGHT_URLS)."""
+    return [u for u in re.split(r"[\s,]+", text or "") if u]
+
+
+def _read_head(sock: socket.socket, limit: int = 65536) -> bytes:
+    data = b""
+    while b"\r\n\r\n" not in data and len(data) < limit:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def _status_line(head: bytes) -> int:
+    match = re.match(rb"HTTP/\d(?:\.\d)?\s+(\d{3})", head)
+    if not match:
+        raise RuntimeError("resposta HTTP inválida")
+    return int(match.group(1))
+
+
+def _open(host: str, port: int, timeout: float) -> tuple:
+    """(socket conectado ao host, notas, via relay?). Com o relay: CONNECT no repassador local."""
+    notes = []
+    if _egress_configured():
+        local = int(os.getenv("EGRESS_LOCAL_PORT", "3128"))
+        try:
+            sock = socket.create_connection(("127.0.0.1", local), timeout=timeout)
+        except OSError as exc:
+            raise RuntimeError(f"relay de saída não está ligado ({type(exc).__name__}); nada sai direto") from None
+        sock.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+        status = _status_line(_read_head(sock))
+        if status != 200:
+            sock.close()
+            raise RuntimeError(f"o relay não conectou (HTTP {status})")
+        notes.append("via relay (DNS no relay)")
+        return sock, notes, True
+    started = time.time()
+    try:
+        socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        raise RuntimeError("DNS: o nome não resolve") from None
+    notes.append(f"DNS {1000 * (time.time() - started):.0f} ms")
+    started = time.time()
+    sock = socket.create_connection((host, port), timeout=timeout)
+    notes.append(f"conexão {1000 * (time.time() - started):.0f} ms")
+    return sock, notes, False
+
+
+def _icp_issuer(der: bytes) -> str:
+    """Nome da AC da ICP-Brasil que emitiu o certificado (vazio se não for da ICP-Brasil)."""
+    try:
+        from cryptography import x509  # noqa: PLC0415
+        import a1cert  # noqa: PLC0415
+
+        leaf = x509.load_der_x509_certificate(der)
+        for ca in a1cert.icp_brasil_certs():
+            if ca.subject == leaf.issuer:
+                names = ca.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
+                return names[0].value if names else ca.subject.rfc4514_string()
+    except Exception:  # noqa: BLE001 - sem /opt/icp-brasil (fora da imagem) ou certificado estranho
+        return ""
+    return ""
+
+
+def _cert_facts(der: bytes) -> tuple:
+    """(emissor, dias até vencer) do certificado do site."""
+    from cryptography import x509  # noqa: PLC0415
+
+    cert = x509.load_der_x509_certificate(der)
+    names = cert.issuer.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
+    issuer = names[0].value if names else cert.issuer.rfc4514_string()
+    left = (cert.not_valid_after_utc - dt.datetime.now(dt.timezone.utc)).days
+    return issuer, left
+
+
+def probe_target(url: str, timeout: float = TARGET_TIMEOUT) -> dict:
+    """Passo do relatório para uma URL: DNS, conexão, TLS e HTTP. Nunca "erro": só ok ou aviso."""
+    shown = mask_url(url)
+    step = f"sistema {shown}"
+    try:
+        parts = urlsplit(url)
+        host, scheme = parts.hostname, parts.scheme.lower()
+        if scheme not in ("http", "https") or not host:
+            raise ValueError
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return {"status": "aviso", "passo": step, "detalhe": "URL inválida (use http:// ou https://)"}
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    started = time.time()
+    problems, notes = [], []
+    sock = None
+    try:
+        sock, notes, _relay = _open(host, port, timeout)
+        sock.settimeout(timeout)
+        if scheme == "https":
+            context = ssl.create_default_context()
+            try:
+                sock = context.wrap_socket(sock, server_hostname=host)
+                der = sock.getpeercert(binary_form=True)
+                trusted = True
+            except ssl.SSLCertVerificationError as exc:
+                reason = exc.verify_message or "certificado não confiável"
+                sock.close()
+                sock, _, _ = _open(host, port, timeout)
+                sock.settimeout(timeout)
+                loose = ssl.create_default_context()
+                loose.check_hostname = False
+                loose.verify_mode = ssl.CERT_NONE
+                sock = loose.wrap_socket(sock, server_hostname=host)
+                der = sock.getpeercert(binary_form=True)
+                trusted = False
+            issuer, left = _cert_facts(der)
+            icp = _icp_issuer(der)
+            tls = f"TLS {sock.version()}, emitido por {issuer[:60]}"
+            if icp:
+                tls += " (ICP-Brasil)"
+            notes.append(tls)
+            if not trusted:
+                problems.append(f"certificado não confiável para o sistema ({reason})"
+                                + ("; é da ICP-Brasil, que os browsers não trazem: o Chrome pode recusar"
+                                   if icp else ""))
+            if left < 0:
+                problems.append(f"certificado do site venceu há {-left} dia(s)")
+            elif left <= CERT_EXPIRY_WARN:
+                problems.append(f"certificado do site vence em {left} dia(s)")
+        # GET (alguns sistemas não respondem HEAD); só a linha de status é lida. Pelo relay também é um túnel
+        # (CONNECT) até o sistema: a requisição vai como para o próprio host
+        sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {parts.netloc.rsplit('@', 1)[-1]}\r\n"
+                      "User-Agent: rpa-worker-preflight\r\nConnection: close\r\n\r\n").encode())
+        status = _status_line(_read_head(sock))
+        notes.append(f"HTTP {status}")
+        if status >= 500:
+            problems.append(f"o sistema respondeu HTTP {status} (fora do ar ou com erro)")
+    except Exception as exc:  # noqa: BLE001 - o relatório continua; vira aviso
+        detail = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+        problems.append(f"não respondeu: {mask_text(detail, url)[:200]}")
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    notes.append(f"{time.time() - started:.1f}s")
+    detail = "; ".join(notes)
+    if problems:
+        return {"status": "aviso", "passo": step, "detalhe": f"{'; '.join(problems)} [{detail}]"}
+    return {"status": "ok", "passo": step, "detalhe": detail}
+
+
+def check_targets(urls: list) -> dict:
+    """Os sistemas respondem daqui? Só avisos (o sistema pode estar fora do ar, não o worker)."""
+    return _summary([probe_target(url) for url in urls])
+
+
 def check_environment(clock_url: str = CLOCK_URL) -> dict:
     """O container tem o que os browsers precisam? Só avisos: nada aqui reprova o worker."""
     steps = []
@@ -389,6 +561,7 @@ def main(argv=None) -> int:
     parser.add_argument("--egress", choices=["auto", "on", "off"], default="auto")
     parser.add_argument("--url", action="append", default=[])
     parser.add_argument("--insecure", action="store_true")
+    parser.add_argument("--target", action="append", default=[])
     parser.add_argument("--clock-url", default=os.getenv("PREFLIGHT_CLOCK_URL") or CLOCK_URL)
     args = parser.parse_args(argv)
 
@@ -401,6 +574,13 @@ def main(argv=None) -> int:
     checks["ambiente"] = check_environment(args.clock_url)
     for step in checks["ambiente"]["passos"]:
         print(f"{SYMBOL[step['status']]} {step['passo']}: {step['detalhe']}", flush=True)
+
+    targets = parse_targets(os.getenv("PREFLIGHT_URLS", "")) + args.target
+    if targets:
+        print("\n== sistemas (PREFLIGHT_URLS) ==", flush=True)
+        checks["sistemas"] = check_targets(targets)
+        for step in checks["sistemas"]["passos"]:
+            print(f"{SYMBOL[step['status']]} {step['passo']}: {step['detalhe']}", flush=True)
 
     print("\n== browsers ==", flush=True)
     if browsers or args.url:

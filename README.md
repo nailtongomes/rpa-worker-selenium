@@ -13,6 +13,9 @@ e publicada no GHCR pelo GitHub Actions a cada mudança na `main`. Para servidor
 (Oracle Ampere, Hetzner CAX, AWS Graviton), use `:latest-arm64`: mesma imagem e mesmo contrato,
 testada no mesmo portão num runner ARM ([receita do servidor ARM](recipes/servidor-arm/README.md)).
 
+> **Página do projeto (PT/EN):** <https://nailtongomes.github.io/rpa-worker-selenium/>: o que a imagem
+> resolve, funcionalidades, segurança e a versão publicada.
+
 > **Começando?** As [receitas plug and play](recipes/README.md) têm arquivos prontos para copiar:
 > testar o seu certificado A1 no PC com o [shutup-and-run](https://github.com/nailtongomes/shutup-and-run),
 > rotinas no PC sem orquestrador, tarefas cadastradas na nuvem (ou por uma IA) e executadas no PC,
@@ -123,6 +126,19 @@ Uma tarefa por container: depois de rodar o script (com sucesso, falha ou timeou
 exemplo) sobe um container limpo para a próxima. Se o download do script falhar, o script não roda e o servidor
 continua esperando outra tarefa.
 
+A tarefa pode trazer variáveis só para aquele script, com as mesmas regras do [JSON de variáveis](#variáveis-por-json-worker_env_json-worker_env_file-worker_env_url):
+
+```json
+{"script_url": "https://.../job.py", "script_name": "job.py",
+ "env": {"LOTE": 7, "CLIENTE_SENHA": "..."}, "env_mode": "preencher"}
+```
+
+- `env_mode`: `preencher` (padrão, só o que o container ainda não tem) ou `substituir` (`null` apaga).
+- O que só vale na partida ou no loop (`USE_*`, `SCREEN_*`, `VNC_*`, `PJEOFFICE_*`, `WORKER_TIMEOUT`, `SCRIPT_URL`,
+  `HELPER_URLS`...) e as variáveis do sistema são recusados com **400**, sem rodar nada. A resposta e o log
+  mostram só os nomes.
+- Os segredos do `env` (nomes com `SENHA`, `TOKEN`... e `WORKER_MASK_VARS`) saem como `***` na saída do script.
+
 ### Certificado digital A1
 
 A imagem traz `/app/a1cert.py` para os scripts configurarem o A1 em Python:
@@ -154,6 +170,11 @@ A cadeia de um A1 ICP-Brasil é validada até as raízes oficiais do ITI, que v�
 `/opt/icp-brasil` (`a1cert.verify_chain(cert)`). Isso não muda a confiança TLS dos browsers.
 Guia completo: [`docs/A1_CERTIFICATE_GUIDE.md`](docs/A1_CERTIFICATE_GUIDE.md); exemplo:
 [`examples/scripts/example_a1_certificate.py`](examples/scripts/example_a1_certificate.py).
+
+**Login gov.br:** por certificado A1 (`a1cert.install_chrome(cert, a1cert.GOVBR_URL_PATTERNS)`, sem senha nem
+código) ou por CPF + senha, com o código da verificação em duas etapas digitado por uma pessoa pelo noVNC
+([ajuda humana](#ajuda-humana-pelo-novnc-handoff_url)). Guia: [`docs/GOVBR.md`](docs/GOVBR.md); script modelo:
+[`examples/scripts/example_govbr_login.py`](examples/scripts/example_govbr_login.py).
 
 ### Saída pela internet do cliente (relay, opcional)
 
@@ -199,6 +220,27 @@ container para com exit 1 e a mensagem diz o que falhou, em vez de quebrar no me
 processo. O relatório fica em `/app/logs/preflight.json`. `PREFLIGHT_ARGS` passa opções, por exemplo
 `PREFLIGHT_ARGS="--browsers chrome --url https://pje.tjxx.jus.br"` para conferir só o Chrome e o
 sistema que o worker usa.
+
+**Os sistemas respondem daqui? (`PREFLIGHT_URLS`)** Sem abrir browser, para cada URL (separadas por vírgula ou
+espaço; ou `--target URL`): DNS, conexão, TLS e a resposta HTTP.
+
+```bash
+docker run --rm -e PREFLIGHT_URLS="https://pje.tjxx.jus.br https://sso.acesso.gov.br" \
+  ghcr.io/nailtongomes/rpa-worker-selenium:latest python /app/preflight.py --browsers none
+```
+
+```text
+✅ sistema https://sso.acesso.gov.br: DNS 4 ms; conexão 12 ms; TLS TLSv1.3, emitido por ...; HTTP 302; 0.4s
+⚠️  sistema https://pje.tjxx.jus.br: certificado não confiável para o sistema (...); é da ICP-Brasil, que os
+    browsers não trazem: o Chrome pode recusar [...]
+```
+
+- Mostra quem emitiu o certificado do site, se o sistema confia nele, se é de uma AC da ICP-Brasil
+  (`/opt/icp-brasil`) e avisa quando ele vence em até 15 dias.
+- **Só avisa** (sistema fora do ar, HTTP 5xx, certificado): o exit code não muda, porque o problema pode ser do
+  sistema e não do worker. Com `PREFLIGHT_ON_START=1`, roda na partida também.
+- Com relay de saída, tudo passa por ele (o DNS também) e, com o relay desligado, nada sai direto.
+- A URL vai para o relatório mascarada (`?token=***`).
 
 ### Qual imagem está rodando?
 
@@ -318,6 +360,19 @@ docker run --rm -e WORKER_ENV_JSON='{"SCRIPT_URL": "https://.../job.py", "USE_XV
 Uma variável da URL que a partida já usou é aplicada onde dá: `LOG_POST_URL` liga a captura do log a partir dali
 e `WORKER_STATUS=1` cria o `status.json`. Vale para todos os modos (execução única, loop, standby e comando
 direto), uma vez por container.
+
+**A cada iteração do loop (`WORKER_ENV_REFRESH=1`):** a URL é baixada de novo antes de cada iteração, a partir da
+segunda, para o lote mudar sem reiniciar o container.
+
+- Cada iteração recebe as variáveis de antes da URL mais as do JSON atual: o que sumiu do JSON volta ao valor de
+  antes (ou ao padrão da imagem) e o que o `docker run` definiu continua vencendo no modo `preencher`.
+- Variáveis que só valem na partida (`USE_*`, `SCREEN_*`, `VNC_*`, `NOVNC_*`, `PJEOFFICE_*`, `TASK_*`,
+  `PREFLIGHT_*`, `LOG_POST_*`, `WORKER_MODE`, `WORKER_LOOP`, `WORKER_STATUS`, `CHROME_PROFILE_URL`, `LOG_MAX_MB`)
+  ficam como estavam, com aviso no log se mudaram no JSON. `WORKER_TIMEOUT`, `SCRIPT_URL`, `HELPER_URLS`,
+  `PING_URL`, `A1_*` e as do seu script mudam na hora.
+- JSON inválido ou URL fora do ar: a iteração **não roda** (exit 78, causa `config_invalida` no status e no ping),
+  as variáveis ficam como no último JSON bom e o loop tenta de novo depois de `WORKER_RESTART_DELAY`.
+- Os valores anteriores ficam só na memória do entrypoint, nunca em disco.
 
 ### Segredos fora do que sai do container
 
@@ -613,6 +668,7 @@ antigo (aceitar o fallback via `requests`).
 | `WORKER_RESULT_FILE` | `/app/tmp/retorno.json` | Onde o script grava o JSON de retorno (vai no `status.json` e no POST) |
 | `WORKER_ENV_JSON` / `WORKER_ENV_FILE` | — (desligado) | Variáveis por JSON (ou base64), lidas antes de tudo; inválido = exit 78 |
 | `WORKER_ENV_URL` / `WORKER_ENV_URL_FILE` / `WORKER_ENV_TIMEOUT` | — / — / `20` | JSON de variáveis baixado na partida (depois do relay); falha = exit 78 |
+| `WORKER_ENV_REFRESH` | `0` | Loop: `1` baixa a `WORKER_ENV_URL` de novo antes de cada iteração (falha = iteração pulada com 78) |
 | `WORKER_ENV_MODE` | `preencher` | `preencher`: só o que não veio no `docker run`; `substituir`: o JSON vence (`null` apaga) |
 | `WORKER_MASK_VARS` | — | Nomes de variáveis (vírgula) cujos valores viram `***` no POST e no `status.json`, além das com nome de segredo |
 | `WORKER_STOP_GRACE` | `0` | `docker stop`: segundos que o script tem para terminar (recebe SIGTERM) antes de os serviços caírem; `0` = como sempre |
@@ -630,6 +686,7 @@ antigo (aceitar o fallback via `requests`).
 | `HANDOFF_DISPLAY` / `HANDOFF_DONE_FILE` | display da partida / `/app/tmp/ajuda-concluida` | Onde aparece a janela "Concluí" / arquivo que conclui o pedido (`docker exec ... touch`) |
 | `WORKER_CLEANUP` | `1` | Loop: depois de cada iteração fecha Chrome/Firefox/drivers que o script deixou abertos e apaga os perfis temporários deles; `0` mantém |
 | `PREFLIGHT_ON_START` / `PREFLIGHT_ARGS` | `0` / — | `1` roda o `preflight.py` ao subir e para o container (exit 1) se falhar; `PREFLIGHT_ARGS` passa opções a ele |
+| `PREFLIGHT_URLS` | — | Sistemas que o preflight confere sem browser (DNS, TLS, HTTP), separados por vírgula ou espaço; só avisos |
 | `RESOURCE_SUMMARY` | `1` | Resumo de CPU/memória (média, p95, pico) ao fim de cada execução; `0` desliga |
 | `RESOURCE_SAMPLE_SECS` / `RESOURCE_LOG` | `1` / `/app/logs/resources.jsonl` | Intervalo das amostras (s) / onde gravar os resumos (`""` não grava) |
 | `RESOURCE_PROCESSES` | `1` | Divisão do resumo por processo (Chrome, PJeOffice, Xvfb, script...); `0` desliga |
@@ -779,6 +836,7 @@ Mais detalhes em [`docs/TESTING.md`](docs/TESTING.md).
 - [docs/WORKER.md](docs/WORKER.md) — worker em loop e modo standby
 - [docs/EGRESS_RELAY.md](docs/EGRESS_RELAY.md) — relay de saída (internet do cliente): variáveis, requisitos do relay e rotina de teste
 - [docs/A1_CERTIFICATE_GUIDE.md](docs/A1_CERTIFICATE_GUIDE.md) — certificado A1: `a1cert`, `.p7s`, PAdES, `a1_check.py` e problemas conhecidos
+- [docs/GOVBR.md](docs/GOVBR.md) — login gov.br por certificado A1 ou por CPF + senha (código pelo noVNC), com script modelo
 - [docs/CA_RUNTIME_MANAGEMENT.md](docs/CA_RUNTIME_MANAGEMENT.md) — CAs em tempo de execução
 - [docs/VNC_QUICKSTART.md](docs/VNC_QUICKSTART.md) — debug visual com VNC/noVNC
 - [docs/VNC_CADDY_PROXY.md](docs/VNC_CADDY_PROXY.md) — VNC atrás de proxy reverso

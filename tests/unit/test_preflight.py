@@ -10,7 +10,7 @@ import preflight  # noqa: E402
 
 
 def test_everything_skipped_is_ok(tmp_path, monkeypatch, capsys):
-    for name in ("A1_PFX_URL", "A1_PFX_PATH", "EGRESS_PROXY_URL", "EGRESS_PROXY_URL_FILE"):
+    for name in ("A1_PFX_URL", "A1_PFX_PATH", "EGRESS_PROXY_URL", "EGRESS_PROXY_URL_FILE", "PREFLIGHT_URLS"):
         monkeypatch.delenv(name, raising=False)
     report = tmp_path / "p.json"
     assert preflight.main(["--browsers", "none", "--clock-url", "off", "--json", str(report)]) == 0
@@ -263,3 +263,202 @@ def test_environment_warns_when_pjeoffice_heap_can_take_the_container(tmp_path, 
     assert result["ok"] is True and step["status"] == status
     if status == "aviso":
         assert "PJEOFFICE_JAVA_XMX=512m" in step["detalhe"] and "2,0 GB" in step["detalhe"]
+
+
+# --- sistemas que o worker usa (PREFLIGHT_URLS) -------------------------------------------
+
+class _Site:
+    """Sistema local: HTTP ou HTTPS (certificado de uma AC própria) respondendo ``status``."""
+
+    def __init__(self, status=200, tls_dir=None):
+        import http.server
+        import ssl
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                self.send_response(status)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        scheme = "http"
+        if tls_dir:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(tls_dir / "site.pem", tls_dir / "site.key")
+            self.server.socket = ctx.wrap_socket(self.server.socket, server_side=True)
+            scheme = "https"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.port = self.server.server_address[1]
+        self.url = f"{scheme}://127.0.0.1:{self.port}/consulta?token=SEGREDO-DO-SITE"
+
+    def close(self):
+        self.server.shutdown()
+
+
+@pytest.fixture
+def site_ca(tmp_path, monkeypatch):
+    """AC "ICP-Brasil" de teste (no lugar de /opt/icp-brasil) e o certificado do site emitido por ela."""
+    import datetime as dt
+    import ipaddress
+
+    import a1cert
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    now = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)
+    ca_key, key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "AC Teste do Tribunal")])
+    ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name).public_key(ca_key.public_key())
+          .serial_number(1).not_valid_before(now).not_valid_after(now + dt.timedelta(days=30))
+          .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+          .sign(ca_key, hashes.SHA256()))
+    site = (x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])).issuer_name(ca_name)
+            .public_key(key.public_key()).serial_number(2).not_valid_before(now)
+            .not_valid_after(now + dt.timedelta(days=10))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+                           critical=False)
+            .sign(ca_key, hashes.SHA256()))
+    pem = ca.public_bytes(serialization.Encoding.PEM)
+    (tmp_path / "raizes.pem").write_bytes(pem)
+    (tmp_path / "acs.pem").write_bytes(pem)
+    (tmp_path / "site.pem").write_bytes(site.public_bytes(serialization.Encoding.PEM))
+    (tmp_path / "site.key").write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                                          serialization.PrivateFormat.PKCS8,
+                                                          serialization.NoEncryption()))
+    monkeypatch.setattr(a1cert, "ICP_BRASIL_DIR", tmp_path)
+    return tmp_path
+
+
+def test_parse_targets():
+    assert preflight.parse_targets(" https://a.jus.br,https://b.gov.br  http://c.example.com/x \n") == [
+        "https://a.jus.br", "https://b.gov.br", "http://c.example.com/x"]
+    assert preflight.parse_targets("") == []
+
+
+@pytest.mark.parametrize("status, expected", [(200, "ok"), (405, "ok"), (503, "aviso")])
+def test_target_http(no_egress, status, expected):
+    site = _Site(status)
+    try:
+        step = preflight.probe_target(site.url)
+    finally:
+        site.close()
+    assert step["status"] == expected and f"HTTP {status}" in step["detalhe"] and "DNS" in step["detalhe"]
+    assert "SEGREDO-DO-SITE" not in json.dumps(step)
+
+
+def test_target_https_untrusted_icp_and_expiring(no_egress, site_ca):
+    site = _Site(200, tls_dir=site_ca)
+    try:
+        step = preflight.probe_target(site.url)
+    finally:
+        site.close()
+    detail = step["detalhe"]
+    assert step["status"] == "aviso" and "AC Teste do Tribunal (ICP-Brasil)" in detail
+    assert "não confiável" in detail and "o Chrome pode recusar" in detail and "vence em" in detail
+    assert "HTTP 200" in detail and "SEGREDO-DO-SITE" not in detail
+
+
+@pytest.mark.parametrize("url, words", [
+    ("http://127.0.0.1:9/", "não respondeu"),
+    ("https://sistema.invalid/", "DNS"),
+    ("ftp://127.0.0.1/", "URL inválida"),
+])
+def test_target_unreachable_is_a_warning(no_egress, url, words):
+    step = preflight.probe_target(url, timeout=3)
+    assert step["status"] == "aviso" and words in step["detalhe"]
+
+
+class _ConnectRelay:
+    """Repassador local de teste: aceita CONNECT para qualquer nome e liga no sistema local."""
+
+    def __init__(self, port):
+        import socket
+        import threading
+
+        self.seen = []
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen()
+        self.port = self.sock.getsockname()[1]
+
+        def pipe(a, b):
+            try:
+                while data := a.recv(65536):
+                    b.sendall(data)
+            except OSError:
+                pass
+            finally:
+                for s in (a, b):
+                    try:
+                        s.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+        def serve():
+            while True:
+                try:
+                    client, _ = self.sock.accept()
+                except OSError:
+                    return
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    head += client.recv(4096)
+                self.seen.append(head.split(b"\r\n")[0].decode())
+                upstream = socket.create_connection(("127.0.0.1", port))
+                client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
+                threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def close(self):
+        self.sock.close()
+
+
+def test_target_goes_through_relay_never_direct(monkeypatch):
+    site = _Site(204)
+    relay = _ConnectRelay(site.port)
+    monkeypatch.setenv("EGRESS_PROXY_URL", "socks5://u:p@relay.invalid:1080")
+    monkeypatch.setenv("EGRESS_LOCAL_PORT", str(relay.port))
+    try:
+        # sistema.invalid não resolve aqui: só passa se o nome for resolvido no relay
+        step = preflight.probe_target(f"http://sistema.invalid:{site.port}/")
+    finally:
+        relay.close()
+        site.close()
+    assert step["status"] == "ok" and "via relay" in step["detalhe"] and "HTTP 204" in step["detalhe"]
+    assert relay.seen == [f"CONNECT sistema.invalid:{site.port} HTTP/1.1"]
+
+
+def test_target_with_relay_down_does_not_go_direct(monkeypatch):
+    site = _Site(200)
+    monkeypatch.setenv("EGRESS_PROXY_URL", "socks5://u:p@relay.invalid:1080")
+    monkeypatch.setenv("EGRESS_LOCAL_PORT", "9")
+    try:
+        step = preflight.probe_target(site.url, timeout=3)
+    finally:
+        site.close()
+    assert step["status"] == "aviso" and "relay de saída não está ligado" in step["detalhe"]
+
+
+def test_preflight_urls_only_warn(tmp_path, monkeypatch, no_egress):
+    for name in ("A1_PFX_URL", "A1_PFX_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    site = _Site(200)
+    monkeypatch.setenv("PREFLIGHT_URLS", f"{site.url}, http://127.0.0.1:9/")
+    report = tmp_path / "p.json"
+    try:
+        rc = preflight.main(["--browsers", "none", "--clock-url", "off", "--json", str(report)])
+    finally:
+        site.close()
+    data = json.loads(report.read_text())
+    steps = data["verificacoes"]["sistemas"]["passos"]
+    assert rc == 0 and data["ok"] is True and [s["status"] for s in steps] == ["ok", "aviso"]
+    assert data["avisos"] >= 1 and "SEGREDO-DO-SITE" not in report.read_text()

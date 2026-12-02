@@ -84,6 +84,7 @@ def test_entrypoint_shellcheck_errors():
         ("WORKER_MAX_ITERATIONS", "0"),
         ("WORKER_MAX_UPTIME", "0"),
         ("WORKER_DEADLINE_ENFORCE", "0"),  # o prazo só informa o script, como antes
+        ("WORKER_ENV_REFRESH", "0"),  # WORKER_ENV_URL só na partida, como antes
         ("WORKER_RESULT_FILE", "/app/tmp/retorno.json"),
     ],
 )
@@ -669,8 +670,9 @@ def test_recycle_reason(tmp_path, max_iter, max_up, done, up, recycle):
 def test_loop_recycles_between_iterations(entrypoint_text):
     loop = _function_body(entrypoint_text, "execute_with_loop")
     recycle = loop.index('recycle="$(recycle_reason "${iteration}")"')
-    assert loop.index("cleanup_iteration") < recycle < loop.index("iteration=$((iteration + 1))")
-    assert "return 0" in loop[recycle:loop.index("iteration=$((iteration + 1))")]
+    # rindex: a iteração pulada por WORKER_ENV_REFRESH também avança o contador, antes
+    assert loop.index("cleanup_iteration") < recycle < loop.rindex("iteration=$((iteration + 1))")
+    assert "return 0" in loop[recycle:loop.rindex("iteration=$((iteration + 1))")]
 
 
 def test_sigterm_handler_tells_the_script_before_services_and_uses_stop_exit_code(entrypoint_text):
@@ -784,9 +786,11 @@ def test_env_url_is_loaded_after_the_relay_and_before_any_download(entrypoint_te
 def _env_loader(tmp_path, call, env):
     prelude = (f'python() {{ if [ "$1" = /app/worker_env.py ]; then shift; python3 {APP_DIR}/worker_env.py "$@"; '
                'else command python3 "$@"; fi; }\n'
-               "WORKER_ENV_GIVEN=\" $(compgen -e | tr '\\n' ' ')\"\n")
+               "WORKER_ENV_GIVEN=\" $(compgen -e | tr '\\n' ' ')\"\n"
+               "declare -A WORKER_ENV_BASE=()\nWORKER_ENV_GIVEN_URL=\"\"\n")
     base = {"WORKER_ENV_SOURCES_FILE": str(tmp_path / "fontes.json")}
-    return _run_function(tmp_path, ["worker_env_load"], call, env={**base, **env}, prelude=prelude)
+    return _run_function(tmp_path, ["worker_env_apply", "worker_env_load", "refresh_env_url"], call,
+                         env={**base, **env}, prelude=prelude)
 
 
 @pytest.mark.parametrize("mode, xvfb, velha", [("", "0", "fica"), ("substituir", "1", "<apagada>")])
@@ -832,6 +836,71 @@ def test_load_env_url_starts_what_the_url_turned_on(tmp_path, load, expected_rc)
         assert "CAPTURA" in result.stdout and "STATUS --init modo=loop fase=iniciando" in result.stdout
     else:
         assert "fim" not in result.stdout and "exit 78" in result.stdout
+
+
+@pytest.mark.parametrize("mode", ["preencher", "substituir"])
+def test_env_refresh_goes_back_to_the_base_then_applies_the_new_json(tmp_path, mode):
+    """WORKER_ENV_REFRESH: cada iteração = ambiente de antes da URL + JSON atual; o que só vale na
+    partida fica como estava (com aviso) e um JSON ruim não muda nada (78)."""
+    import http.server
+    import threading
+
+    served = tmp_path / "www"
+    served.mkdir()
+    (served / "env.json").write_text(json.dumps(
+        {"LOTE": "1", "WORKER_TIMEOUT": "60", "FICA": "json", "USE_VNC": True, "SO_NO_PRIMEIRO": "x"}))
+    (tmp_path / "v2.json").write_text(json.dumps({"LOTE": "2", "USE_VNC": False, "FICA": "json2"}))
+    (tmp_path / "v3.json").write_text('{"LOTE": "3", "USE_XVFB": "talvez"}')
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(served), **kwargs)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    show = ('printf "%s LOTE=%s TIMEOUT=%s FICA=%s VNC=%s PRIMEIRO=%s\\n" "$1" "${LOTE-nada}" "${WORKER_TIMEOUT-nada}" '
+            '"${FICA-nada}" "${USE_VNC-nada}" "${SO_NO_PRIMEIRO-nada}"')
+    call = (f"show() {{ {show}; }}\n"
+            "export WORKER_TIMEOUT=3600\n"  # padrão do entrypoint: definido depois do compgen
+            'WORKER_ENV_GIVEN_URL="$WORKER_ENV_GIVEN"; worker_env_load url || echo "url=$?"; show inicio\n'
+            f"cp {tmp_path}/v2.json {served}/env.json\n"
+            'refresh_env_url || echo "refresh=$?"; show iteracao2\n'
+            f"cp {tmp_path}/v3.json {served}/env.json\n"
+            'refresh_env_url || echo "refresh=$?"; show iteracao3\n'
+            'bash -c \'echo "FILHO LOTE=$LOTE"\'')
+    try:
+        result = _env_loader(tmp_path, call, {
+            "WORKER_ENV_URL": f"http://127.0.0.1:{server.server_address[1]}/env.json", "WORKER_ENV_MODE": mode,
+            "WORKER_ENV_REFRESH": "1", "FICA": "docker", "USE_VNC": "0"})
+    finally:
+        server.shutdown()
+    out = result.stdout
+    fica, vnc = ("docker", "0") if mode == "preencher" else ("json", "1")
+    assert f"inicio LOTE=1 TIMEOUT=60 FICA={fica} VNC={vnc} PRIMEIRO=x" in out, result
+    fica2 = "docker" if mode == "preencher" else "json2"
+    # WORKER_TIMEOUT volta ao padrão, SO_NO_PRIMEIRO some, USE_VNC (só da partida) fica como estava
+    assert f"iteracao2 LOTE=2 TIMEOUT=3600 FICA={fica2} VNC={vnc} PRIMEIRO=nada" in out, result
+    assert "refresh=78" in out and f"iteracao3 LOTE=2 TIMEOUT=3600 FICA={fica2}" in out, result
+    assert "skipping this iteration (exit 78)" in out and "FILHO LOTE=2" in out
+    assert ("só vale(m) na partida" in result.stderr and "USE_VNC" in result.stderr) == (mode == "substituir")
+    assert "url=" not in out
+
+
+def test_env_refresh_is_off_by_default(tmp_path):
+    result = _env_loader(tmp_path, 'refresh_env_url; echo "rc=$?"', {"WORKER_ENV_URL": "http://127.0.0.1:9/x"})
+    assert result.stdout.strip() == "rc=0" and not result.stderr
+
+
+def test_loop_refreshes_before_each_iteration_after_the_first(entrypoint_text):
+    loop = _function_body(entrypoint_text, "execute_with_loop")
+    refresh = loop.index('[ "${iteration}" -gt 1 ] && ! refresh_env_url')
+    assert loop.index("egress_ready") < refresh < loop.index("Starting iteration #")
+    skipped = loop[refresh:loop.index("Starting iteration #")]
+    assert "after_execution 78" in skipped and "continue" in skipped and "iteration=$((iteration + 1))" in skipped
+    assert 'WORKER_ENV_GIVEN_URL="${WORKER_ENV_GIVEN}"' in _function_body(entrypoint_text, "load_env_url")
 
 
 def test_export_run_info_clears_the_last_result(tmp_path):

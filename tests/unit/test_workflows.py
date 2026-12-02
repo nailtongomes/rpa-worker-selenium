@@ -141,6 +141,9 @@ MIN_MAJOR = {
     "docker/build-push-action": 7,
     "docker/setup-buildx-action": 4,
     "docker/login-action": 4,
+    "actions/configure-pages": 6,
+    "actions/upload-pages-artifact": 5,
+    "actions/deploy-pages": 5,
 }
 
 
