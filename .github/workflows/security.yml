@@ -1,0 +1,204 @@
+# =============================================================================
+# Security — vulnerabilidades e dependências comprometidas na imagem publicada
+#
+# Todo dia, nas imagens publicadas (:latest e :latest-arm64, cada uma no seu runner):
+#   scan  scripts/vuln-scan.py: inventário (dpkg, pip da venv, o que o apt já tem
+#         mais novo) + base OSV. Sem scanner de terceiros; nada do entrypoint roda.
+#   fix   scripts/vuln-fix.py tenta corrigir: versão corrigida no requirements.txt e
+#         ARG SECURITY_REFRESH no Dockerfile.trixie (rebuild com apt-get upgrade),
+#         num PR da branch security/auto-fix. O CI é disparado no PR (PR aberto pelo
+#         GITHUB_TOKEN não dispara workflows sozinho) e o merge é humano.
+#         O que precisa de gente (teto de versão, pin sobrescrito, SeleniumBase,
+#         aviso sem correção, pacote malicioso) vai para uma issue única.
+#   Dependência comprometida (aviso MAL-): issue + workflow vermelho (e-mail do GitHub).
+# O CI e o release também reprovam imagem nova com dependência comprometida.
+# =============================================================================
+name: Security (vulnerabilities)
+
+on:
+  schedule:
+    - cron: '43 9 * * *'   # 09:43 UTC = 06:43 em Brasília (depois do nightly)
+  workflow_dispatch:
+    inputs:
+      corrigir:
+        description: 'Abrir/atualizar o PR de correção'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    name: scan (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            tag: latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            tag: latest-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Pull published image
+        run: docker pull -q "ghcr.io/nailtongomes/rpa-worker-selenium:${{ matrix.tag }}"
+
+      # Exit 3 = base OSV fora do ar: o job fica vermelho e o fix não age com dado incompleto
+      - name: Scan (OSV)
+        env:
+          IMAGE: ghcr.io/nailtongomes/rpa-worker-selenium:${{ matrix.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p vuln
+          rc=0
+          scripts/vuln-scan.py --image "$IMAGE" --fail-on none \
+            --json "vuln/${ARCH}.json" --markdown "vuln/${ARCH}.md" >/dev/null || rc=$?
+          cat "vuln/${ARCH}.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Upload scan
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: vuln-${{ matrix.arch }}
+          path: vuln/
+          retention-days: 14
+
+  fix:
+    needs: scan
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write        # branch security/auto-fix
+      pull-requests: write   # PR de correção
+      issues: write          # issue quando precisa de uma pessoa
+      actions: write         # dispara o CI na branch do PR
+    env:
+      BRANCH: security/auto-fix
+      ISSUE_TITLE: "🛡️ Vulnerabilidades na imagem: ação necessária"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download scans
+        uses: actions/download-artifact@v8
+        with:
+          pattern: vuln-*
+          merge-multiple: true
+          path: vuln
+
+      - name: Plan fixes (scripts/vuln-fix.py)
+        id: plan
+        run: |
+          scripts/vuln-fix.py --scan vuln/amd64.json --scan vuln/arm64.json \
+            --pr-body vuln/pr-body.md --issue-body vuln/issue-body.md --github-output "$GITHUB_OUTPUT"
+          git diff --stat
+
+      - name: Open or update the fix PR
+        id: pr
+        if: steps.plan.outputs.changed == 'true' && (github.event_name == 'schedule' || inputs.corrigir)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -q -B "$BRANCH"
+          git add requirements.txt Dockerfile.trixie
+          { echo "Segurança: dependências com versão corrigida (rotina de vulnerabilidades)"; echo; cat vuln/pr-body.md; } > vuln/commit-msg.txt
+          git commit -q -F vuln/commit-msg.txt
+          pushed=1
+          if git fetch -q origin "$BRANCH" 2>/dev/null && git diff --quiet FETCH_HEAD HEAD -- requirements.txt Dockerfile.trixie; then
+            echo "A branch $BRANCH já tem estas correções"
+            pushed=0
+          else
+            git push -q --force origin "HEAD:refs/heads/$BRANCH"
+          fi
+          pr="$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=$GITHUB_REPOSITORY_OWNER:$BRANCH&state=open" --jq '.[0].number // empty')"
+          if [ -z "$pr" ]; then
+            if pr="$(gh api "repos/$GITHUB_REPOSITORY/pulls" -f title="Segurança: correções da rotina de vulnerabilidades" \
+                  -f head="$BRANCH" -f base=main -F body=@vuln/pr-body.md --jq .number)"; then
+              echo "PR aberto: #$pr"
+            else
+              pr=""
+              echo "failed=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::Não consegui abrir o PR. Habilite Settings > Actions > General > 'Allow GitHub Actions to create and approve pull requests'; a correção está na branch $BRANCH."
+            fi
+          else
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -F body=@vuln/pr-body.md >/dev/null
+            echo "PR atualizado: #$pr"
+          fi
+          echo "number=$pr" >> "$GITHUB_OUTPUT"
+          if [ "$pushed" = 1 ]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" -f ref="$BRANCH"
+            echo "CI disparado em $BRANCH"
+          fi
+
+      # Nada a corrigir (o release com as correções já saiu): o PR antigo fica sem objeto
+      - name: Close a stale fix PR
+        if: steps.plan.outputs.status == 'ok' && steps.plan.outputs.fixes == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pr="$(gh api "repos/$GITHUB_REPOSITORY/pulls?head=$GITHUB_REPOSITORY_OWNER:$BRANCH&state=open" --jq '.[0].number // empty')"
+          if [ -n "$pr" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" -f body="A imagem publicada não tem mais o que este PR corrigia: fechando." >/dev/null
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -f state=closed >/dev/null
+            echo "PR #$pr fechado"
+          fi
+
+      - name: Sync the action-needed issue
+        if: always() && steps.plan.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_ISSUE: ${{ steps.plan.outputs.compromised != '0' || steps.plan.outputs.manual != '0' || steps.pr.outputs.failed == 'true' || steps.plan.outputs.status != 'ok' }}
+          PR_FAILED: ${{ steps.pr.outputs.failed }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          body=vuln/issue-body.md
+          if [ "$PR_FAILED" = "true" ]; then
+            printf '\n> O PR de correção não pôde ser aberto pelo GITHUB_TOKEN: habilite Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests" ou abra pela branch: %s/compare/main...%s\n' \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$BRANCH" >> "$body"
+          elif [ -n "$PR_NUMBER" ]; then
+            printf '\nPR de correção: #%s\n' "$PR_NUMBER" >> "$body"
+          fi
+          printf '\nRun: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$body"
+          issue="$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+            --jq '[.[] | select(.title == env.ISSUE_TITLE and (has("pull_request") | not))][0].number // empty')"
+          if [ "$NEEDS_ISSUE" = "true" ]; then
+            if [ -n "$issue" ]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$issue" -F body=@"$body" >/dev/null
+              echo "Issue atualizada: #$issue"
+            else
+              gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$ISSUE_TITLE" -F body=@"$body" --jq '"Issue aberta: #\(.number)"'
+            fi
+          elif [ -n "$issue" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" -f body="Nada mais a fazer na imagem publicada: fechando." >/dev/null
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$issue" -f state=closed >/dev/null
+            echo "Issue #$issue fechada"
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f vuln/pr-body.md ]; then cat vuln/pr-body.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      # Vermelho de propósito: o GitHub manda e-mail de falha de workflow agendado
+      - name: Fail on compromised dependency
+        if: steps.plan.outputs.compromised != '' && steps.plan.outputs.compromised != '0'
+        run: |
+          echo "::error::Dependência comprometida na imagem publicada: veja a issue '$ISSUE_TITLE'"
+          exit 1

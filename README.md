@@ -739,6 +739,12 @@ Cada release também cria um [GitHub Release](https://github.com/nailtongomes/rp
 com o digest publicado, os PRs incluídos, o que mudou dentro da imagem (versões de
 browsers/drivers/pip) e os **comandos de rollback** para a versão anterior.
 
+Vulnerabilidades: uma rotina diária ([`security.yml`](.github/workflows/security.yml)) confere a `:latest` e a
+`:latest-arm64` na base [OSV](https://osv.dev) (pacotes Debian e Python), abre um PR com as versões corrigidas
+(`requirements.txt` e `ARG SECURITY_REFRESH`, que reconstrói com `apt-get upgrade`) e uma issue quando precisa de
+uma pessoa. Dependência comprometida (pacote malicioso) reprova o CI e o release. Detalhes em
+[docs/VULNERABILITIES.md](docs/VULNERABILITIES.md).
+
 Rollback: troque `:latest` pela tag anterior no seu compose/Kestra
 (`docker pull ghcr.io/nailtongomes/rpa-worker-selenium:<tag>`), ou aponte a `:latest` de volta
 para todos com `docker buildx imagetools create -t ...:latest ...:sha-<anterior>`. O GHCR guarda
@@ -777,8 +783,8 @@ examples/
   compose/               # docker-compose de worker, standby, debug e Caddy
   scripts/               # scripts Python de exemplo
 docs/                    # guias (worker, certificados A1/CA, VNC, testes) e baseline da imagem
-scripts/                 # test-image.sh (portão), run-recipe.py, image-snapshot.sh, release-notes.sh, update-icp-brasil.py
-.github/workflows/       # ci.yml (PR), build-push-ghcr.yml (release com testes), nightly.yml
+scripts/                 # test-image.sh (portão), run-recipe.py, image-snapshot.sh, release-notes.sh, update-icp-brasil.py, build-site.py, vuln-scan.py/vuln-fix.py
+.github/workflows/       # ci.yml (PR), build-push-ghcr.yml (release com testes), nightly.yml, security.yml (vulnerabilidades), pages.yml
 ```
 
 Só o que está em `image/` e o `requirements.txt` entram no contexto de build
@@ -843,6 +849,7 @@ Mais detalhes em [`docs/TESTING.md`](docs/TESTING.md).
 - [docs/FULL_SMOKE_TEST.md](docs/FULL_SMOKE_TEST.md) — smoke test completo
 - [docs/TESTING.md](docs/TESTING.md) — estratégia de testes
 - [docs/DOWNLOADS.md](docs/DOWNLOADS.md) — downloads no modo anônimo (`uc` + `incognito`): o problema, o contorno e quando reaplicar
+- [docs/VULNERABILITIES.md](docs/VULNERABILITIES.md) — rotina de vulnerabilidades: scan diário (OSV), PR de correção, dependência comprometida bloqueia o release
 - [docs/CHROMEDRIVER_STABILITY.md](docs/CHROMEDRIVER_STABILITY.md) — `Connection refused` no ChromeDriver: investigação, causa (SeleniumBase 4.58 no UC), testes de estabilidade e versões fixas
 - [AGENTS.md](AGENTS.md) — guia para agentes de IA trabalhando neste repositório
 

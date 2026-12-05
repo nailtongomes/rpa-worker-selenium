@@ -137,6 +137,9 @@
       <div class="card"><h3>Tested releases</h3><p>Each release is published only after a quality gate run on the image
         itself: A1 with mTLS, relay, browsers, PJeOffice and the image contract. Every version has a digest and a rollback
         command.</p></div>
+      <div class="card"><h3>Watched dependencies</h3><p>Every day, the published image's Debian and Python packages are
+        checked against the public OSV database: fixes arrive in a tested pull request, and a compromised dependency
+        (a malicious package) blocks publishing.</p></div>
     </div>
   </div>
 </section>

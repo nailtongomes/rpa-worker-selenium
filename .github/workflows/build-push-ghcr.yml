@@ -129,6 +129,13 @@ jobs:
       - name: 🧪 Quality gate (scripts/test-image.sh)
         run: scripts/test-image.sh rpa-worker:candidate test-results
 
+      # Dependência comprometida (aviso de pacote malicioso no OSV) não é publicada; OSV fora do ar = aviso,
+      # para uma queda externa não segurar o release (a rotina diária, security.yml, confere de novo)
+      - name: 🛡️ Compromised dependencies (scripts/vuln-scan.py)
+        run: |
+          scripts/vuln-scan.py --image rpa-worker:candidate --no-apt --fail-on compromised --allow-unavailable \
+            --markdown test-results/vulnerabilities.md --json test-results/vulnerabilities.json
+
       # Which image is in production now (= rollback target in the release notes)
       - name: 📌 Current production (rollback target)
         id: prev
@@ -218,7 +225,7 @@ jobs:
       - name: 📊 Build Summary
         if: always()
         run: |
-          cat test-results/summary.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          cat test-results/summary.md test-results/vulnerabilities.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
           {
             echo ""
             echo "## 📦 Release"

@@ -30,7 +30,8 @@ Usuários da imagem dependem do que está abaixo. Não mude nada disso sem pedid
   Sem `EGRESS_PROXY_URL` o container sai direto, como sempre (recurso opcional, só alguns clientes). Os defaults do entrypoint
   estão travados em `tests/unit/test_entrypoint.py`.
 - Build-args usados pelo release: `BUILD_PJEOFFICE=1`, `ENABLE_PDF_TOOLS=1`,
-  `ENABLE_VNC=1`, `ENABLE_NOVNC=1`, `CHROME_PROFILE_URL`, `SELENIUMBASE_REFRESH`,
+  `ENABLE_VNC=1`, `ENABLE_NOVNC=1`, `CHROME_PROFILE_URL`, `SELENIUMBASE_REFRESH`, `SECURITY_REFRESH` (valor fixo no
+  Dockerfile, trocado pela rotina de vulnerabilidades),
   `IMAGE_REVISION`/`IMAGE_CREATED` (só a identificação, na última camada). `SELENIUMBASE_VERSION` (fixo no
   Dockerfile; `latest` só no canário do nightly).
 
@@ -68,10 +69,11 @@ Para conferir se uma mudança alterou o contrato, compare snapshots
 | `examples/scripts/` | scripts de exemplo (não vão para a imagem) |
 | `docs/` | guias de uso (inclusive `GOVBR.md`, login gov.br); `docs/baseline/` tem a foto da imagem de produção |
 | `site/` | página do projeto no GitHub Pages (PT em `index.html`, EN em `en/`), HTML/CSS sem JavaScript nem recursos externos; o bloco "versão atual" é preenchido no build |
-| `scripts/` | `test-image.sh` (portão), `run-recipe.py` (roda uma receita do shutup-and-run com o Docker local), `image-snapshot.sh`, `release-notes.sh` (notas do GitHub Release), `update-icp-brasil.py` e `build-site.py` (monta a página: versões do Dockerfile + último release) |
+| `scripts/` | `test-image.sh` (portão), `run-recipe.py` (roda uma receita do shutup-and-run com o Docker local), `image-snapshot.sh`, `release-notes.sh` (notas do GitHub Release), `update-icp-brasil.py`, `build-site.py` (monta a página: versões do Dockerfile + último release) e `vuln-scan.py`/`vuln-fix.py` (vulnerabilidades pela base OSV e a correção no `requirements.txt`/`SECURITY_REFRESH`) |
 | `.github/workflows/ci.yml` | CI de PR: unit tests + build igual ao release + `test-image.sh` |
 | `.github/workflows/build-push-ghcr.yml` | release: build → `test-image.sh` → push para o GHCR |
 | `.github/workflows/nightly.yml` | build diário sem cache + `test-image.sh` + relatório de drift |
+| `.github/workflows/security.yml` | vulnerabilidades da `:latest`/`:latest-arm64` todo dia: PR `security/auto-fix` (CI disparado nele, merge humano), issue quando precisa de gente, vermelho com dependência comprometida |
 | `.github/workflows/pages.yml` | publica `site/` no GitHub Pages (push em `site/**` na `main`, depois de cada release e manual) |
 | `.github/dependabot.yml` | PR semanal agrupado atualizando as GitHub Actions |
 
@@ -222,6 +224,15 @@ depois de reconectar e de fechar a aba), não na imagem: decisão do mantenedor.
 o problema e o contorno, lendo o snippet de `docs/DOWNLOADS.md`. Se ficar vermelho, a mensagem diz se o problema
 sumiu (atualize o guia e o teste) ou se o contorno quebrou (não publique).
 
+**Vulnerabilidades (`scripts/vuln-scan.py`, `scripts/vuln-fix.py`, `security.yml`):** sem scanner de terceiros (o
+inventário sai da imagem por `docker run --entrypoint /bin/bash`, a consulta vai à API do OSV). Dependência
+comprometida (aviso `MAL-`, também como alias) reprova o CI e o release, depois do portão e antes do push; OSV fora do
+ar nunca reprova ali (`--allow-unavailable`). O bot só edita `requirements.txt` e o `ARG SECURITY_REFRESH` do
+`Dockerfile.trixie` (fica antes do primeiro `apt-get` do runtime, que faz `apt-get upgrade`), abre PR na branch
+`security/auto-fix` e dispara o `ci.yml` nela: nunca faz merge, push na `main` nem publica imagem. Versão vinda do OSV
+só entra no `requirements.txt` se casar com `SAFE_VERSION`. Pacote instalado fora do `requirements.txt` com versão
+própria: `REBUILD_ONLY`/`MANUAL` no `vuln-fix.py`.
+
 **Página do projeto (`site/`):** PT e EN com a mesma estrutura (mesmos `id`, cartões e blocos de código), travada
 em `tests/unit/test_site.py`, assim como os links (arquivos que existem no repositório) e a ausência de JavaScript,
 recursos externos e dados pessoais. Funcionalidade nova que mereça destaque entra nas duas línguas. Nada de
@@ -274,6 +285,8 @@ noVNC → VNC) devem checar a dependência e pular com aviso, não falhar.
   comandos de rollback (`scripts/release-notes.sh`, informativo). Em matriz: o arm64 publica as mesmas
   tags com sufixo `-arm64` (sem GitHub Release próprio). Mantém 10 versões no GHCR (5 por arquitetura).
 - `nightly.yml`: build diário sem cache + portão + relatório do que mudaria + variante FFmpeg.
+- `security.yml`: vulnerabilidades da imagem publicada todo dia, PR de correção (merge humano) e issue
+  ([docs/VULNERABILITIES.md](docs/VULNERABILITIES.md)). CI e release reprovam dependência comprometida.
 - Regras travadas em `tests/unit/test_workflows.py`: push só depois do portão, mesmas flags
   em CI/nightly/release, nenhum `|| exit 0`. Passos informativos usam `continue-on-error`.
 
@@ -367,5 +380,8 @@ noVNC → VNC) devem checar a dependência e pular com aviso, não falhar.
   `pages.yml`, versão atual preenchida no build), guia gov.br (`docs/GOVBR.md`, `a1cert.GOVBR_URL_PATTERNS`, script
   modelo), sistemas no preflight (`PREFLIGHT_URLS`), `WORKER_ENV_URL` a cada iteração (`WORKER_ENV_REFRESH`) e
   `"env"` por tarefa no standby.
+- [x] **Vulnerabilidades:** rotina diária na base OSV (`security.yml`, `scripts/vuln-scan.py`), correção automática
+  em PR (`scripts/vuln-fix.py`: versões corrigidas no `requirements.txt`, `ARG SECURITY_REFRESH` + `apt-get upgrade`),
+  issue para o que precisa de gente e dependência comprometida bloqueando CI e release.
 - [ ] **Fase 3:** alinhar `requirements.txt` com o que de fato roda (`cryptography`, `psutil`,
   `oscrypto`); revisar `set -e` x falha no download do profile.
