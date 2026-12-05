@@ -231,7 +231,10 @@ ar nunca reprova ali (`--allow-unavailable`). O bot só edita `requirements.txt`
 `Dockerfile.trixie` (fica antes do primeiro `apt-get` do runtime, que faz `apt-get upgrade`), abre PR na branch
 `security/auto-fix` e dispara o `ci.yml` nela: nunca faz merge, push na `main` nem publica imagem. Versão vinda do OSV
 só entra no `requirements.txt` se casar com `SAFE_VERSION`. Pacote instalado fora do `requirements.txt` com versão
-própria: `REBUILD_ONLY`/`MANUAL` no `vuln-fix.py`.
+própria: `REBUILD_ONLY`/`MANUAL` no `vuln-fix.py`. O que conta é decisão do mantenedor, em `scripts/vuln-policy.json`:
+`min_severity` (HIGH), `hold` (pandas e PyPDF2 ficam nas versões antigas por causa de scripts antigos: nunca suba
+sem pedido), `raise_ceiling` (cryptography) e `accept` com prazo. Versão segura que quebra script não entra: o cenário
+"compatibilidade dos scripts" do portão (`tests/image/test_python_compat.py`, `tests/image/compat/`) existe para isso.
 
 **Página do projeto (`site/`):** PT e EN com a mesma estrutura (mesmos `id`, cartões e blocos de código), travada
 em `tests/unit/test_site.py`, assim como os links (arquivos que existem no repositório) e a ausência de JavaScript,

@@ -263,7 +263,7 @@ def test_scan_classifies_everything(osv_url, inventory):
     assert debian["vulnerable_sources"] == 3
     fixes = {f["source"]: f for f in debian["fixes"]}
     assert set(fixes) == {"openssl", "libzstd"}, "bash tem update no apt, mas não corrige o aviso"
-    assert fixes["openssl"]["ids"] == ["DEBIAN-CVE-ssl"] and fixes["openssl"]["severity"] == "high"
+    assert fixes["openssl"]["ids"] == ["DEBIAN-CVE-ssl"] and fixes["openssl"]["severity"] == "HIGH" and fixes["openssl"]["levels"] == {"DEBIAN-CVE-ssl": "HIGH"}
     assert fixes["libzstd"]["candidate"] == "1.5.7+dfsg-1+deb13u1", "sem o +bN do binário"
     details = [c for c in FakeOsv.calls if c.startswith("/v1/vulns/")]
     assert "/v1/vulns/DEBIAN-CVE-glibc" not in details, "detalhe do Debian só de pacote com update no apt"
@@ -318,9 +318,36 @@ PyJWT==2.10.1
 urllib3>=2.5.0,<3
 cryptography>=44,<47
 psutil==6.1.0
+pandas==2.2.3
 requests>=2.32.3  # HTTP
 evil-pkg>=1.0
 """
+
+POLICY = {"min_severity": "HIGH", "hold": {"pandas": "scripts antigos"},
+          "raise_ceiling": {"cryptography": "teto só evita conflito"}, "accept": []}
+TODAY = "2026-12-05"
+
+
+@pytest.mark.parametrize("vector, score", [
+    ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8),
+    ("CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:H", 7.7),
+    ("CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:L/A:N", 6.4),
+    ("CVSS:3.0/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N", 3.1),
+    ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N", 0.0),
+])
+def test_cvss3_score(vector, score):
+    assert vuln_scan.cvss3_score(vector) == score
+
+
+def test_severity_normalization():
+    assert vuln_scan.severity({"database_specific": {"severity": "MODERATE"}}) == "MODERATE"
+    assert vuln_scan.severity({"database_specific": {"severity": "medium"}}) == "MODERATE"
+    assert vuln_scan.severity({"severity": [{"type": "CVSS_V3",
+                                             "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}]}) == "CRITICAL"
+    assert vuln_scan.severity({"severity": [{"type": "CVSS_V4", "score": "CVSS:4.0/AV:N"}],
+                               "affected": [{"ecosystem_specific": {"urgency": "high"}}]}) == "HIGH"
+    assert vuln_scan.severity({"affected": [{"ecosystem_specific": {"urgency": "not yet assigned"}}]}) == "—"
+    assert vuln_scan.level_rank("—") < vuln_scan.level_rank("LOW") < vuln_scan.level_rank("CRITICAL")
 
 
 @pytest.mark.parametrize("spec, installed, target, exclude, expected", [
@@ -334,6 +361,12 @@ def test_new_spec(spec, installed, target, exclude, expected):
     assert vuln_fix.new_spec(spec, installed, target, exclude) == (expected, "")
 
 
+def test_new_spec_raises_an_allowed_ceiling():
+    assert vuln_fix.new_spec(">=44,<47", "46.0.7", "50.0.0", [], raise_ceiling=True) == (">=50.0.0,<51", "")
+    assert vuln_fix.new_spec(">=44,<47", "46.0.7", "46.0.9", [], raise_ceiling=True) == (">=46.0.9,<47", ""), \
+        "dentro do teto, o teto fica"
+
+
 @pytest.mark.parametrize("spec, installed, target, exclude, reason", [
     (">=44,<47", "46.0.7", "50.0.0", [], "teto"),
     ("==6.1.0", "7.2.2", "7.2.3", [], "não é a versão que roda"),
@@ -345,40 +378,53 @@ def test_new_spec_needs_a_person(spec, installed, target, exclude, reason):
     assert spec is None and reason in why
 
 
+def _vuln(vuln_id, severity, fixed, aliases=()):
+    return {"id": vuln_id, "aliases": list(aliases), "severity": severity, "fixed": fixed}
+
+
+def _pkg(name, version, *vulns):
+    return {"package": name, "version": version, "vulns": list(vulns),
+            "target": max((v["fixed"] for v in vulns if v["fixed"]), default=None,
+                          key=vuln_scan._pep440_key),
+            "unfixed": [v["id"] for v in vulns if not v["fixed"]]}
+
+
 def _scan(**overrides):
     result = {"image": "img:latest", "arch": "amd64", "status": "ok", "error": "", "compromised": [],
-              "pypi": [{"package": "PyJWT", "version": "2.10.1", "target": "2.15.0", "unfixed": [],
-                        "vulns": [{"id": "GHSA-jwt"}]},
-                       {"package": "urllib3", "version": "2.5.0", "target": "2.6.0", "unfixed": [],
-                        "vulns": [{"id": "GHSA-urllib3"}]},
-                       {"package": "cryptography", "version": "46.0.7", "target": "50.0.0", "unfixed": [],
-                        "vulns": [{"id": "GHSA-c"}]},
-                       {"package": "Jinja2", "version": "3.1.4", "target": "3.1.6", "unfixed": [],
-                        "vulns": [{"id": "GHSA-j"}]},
-                       {"package": "seleniumbase", "version": "4.59.2", "target": "4.60.0", "unfixed": [],
-                        "vulns": [{"id": "GHSA-sb"}]},
-                       {"package": "pip", "version": "25.0", "target": "25.3", "unfixed": [],
-                        "vulns": [{"id": "GHSA-pip"}]},
-                       {"package": "PyPDF2", "version": "3.0.1", "target": None, "unfixed": ["GHSA-pdf"],
-                        "vulns": [{"id": "GHSA-pdf"}]}],
-              "debian": {"fixes": [{"source": "openssl", "installed": "3.5.9-1~deb13u1",
-                                    "candidate": "3.5.10-1~deb13u1", "ids": ["DSA-1"], "severity": "high"}]}}
+              "pypi": [_pkg("PyJWT", "2.10.1", _vuln("GHSA-jwt-c", "CRITICAL", "2.12.0"),
+                            _vuln("GHSA-jwt-m", "MODERATE", "2.15.0")),
+                       _pkg("urllib3", "2.5.0", _vuln("GHSA-urllib3", "HIGH", "2.6.0")),
+                       _pkg("cryptography", "46.0.7", _vuln("GHSA-c", "HIGH", "50.0.0")),
+                       _pkg("Jinja2", "3.1.4", _vuln("GHSA-j", "HIGH", "3.1.6")),
+                       _pkg("seleniumbase", "4.59.2", _vuln("GHSA-sb", "HIGH", "4.60.0")),
+                       _pkg("pip", "25.0", _vuln("GHSA-pip", "HIGH", "25.3")),
+                       _pkg("pandas", "2.2.3", _vuln("GHSA-pd", "HIGH", "2.3.1")),
+                       _pkg("PyPDF2", "3.0.1", _vuln("GHSA-pdf", "MODERATE", None)),
+                       _pkg("lxml", "5.0", _vuln("GHSA-lx", "CRITICAL", None)),
+                       _pkg("bs4-low", "1.0", _vuln("GHSA-low", "LOW", "1.1"))],
+              "debian": {"fixes": [
+                  {"source": "openssl", "installed": "3.5.9-1~deb13u1", "candidate": "3.5.10-1~deb13u1",
+                   "ids": ["DEBIAN-CVE-1", "DEBIAN-CVE-2"], "severity": "HIGH",
+                   "levels": {"DEBIAN-CVE-1": "HIGH", "DEBIAN-CVE-2": "LOW"}},
+                  {"source": "shadow", "installed": "1:4.17.4-2", "candidate": "1:4.17.4-2+deb13u1",
+                   "ids": ["DSA-6661-1"], "severity": "—", "levels": {"DSA-6661-1": "—"}},
+                  {"source": "tar", "installed": "1.35", "candidate": "1.35+deb13u1",
+                   "ids": ["DEBIAN-CVE-3"], "severity": "LOW", "levels": {"DEBIAN-CVE-3": "LOW"}}]}}
     result.update(overrides)
     return result
 
 
-def _files(tmp_path, scans):
+def _files(tmp_path, scans, policy=None):
     (tmp_path / "requirements.txt").write_text(REQUIREMENTS)
     (tmp_path / "Dockerfile").write_text('FROM x\nARG SECURITY_REFRESH=""\nRUN apt-get update\n')
-    paths = []
+    (tmp_path / "policy.json").write_text(json.dumps(POLICY if policy is None else policy))
+    args = []
     for index, scan in enumerate(scans):
         path = tmp_path / f"scan{index}.json"
         path.write_text(json.dumps(scan))
-        paths.append(path)
-    args = []
-    for path in paths:
         args += ["--scan", str(path)]
     return args + ["--requirements", str(tmp_path / "requirements.txt"), "--dockerfile", str(tmp_path / "Dockerfile"),
+                   "--policy", str(tmp_path / "policy.json"), "--today", TODAY,
                    "--pr-body", str(tmp_path / "pr.md"), "--issue-body", str(tmp_path / "issue.md"),
                    "--github-output", str(tmp_path / "out.txt")]
 
@@ -387,36 +433,76 @@ def _outputs(tmp_path):
     return dict(line.split("=", 1) for line in (tmp_path / "out.txt").read_text().splitlines())
 
 
-def test_fix_edits_requirements_and_refreshes_the_build(tmp_path):
-    arm = _scan(arch="arm64", pypi=[{"package": "PyJWT", "version": "2.10.1", "target": "2.16.0", "unfixed": [],
-                                     "vulns": [{"id": "GHSA-jwt-arm"}]}], debian={"fixes": []})
-    assert vuln_fix.main(_files(tmp_path, [_scan(), arm]) + ["--scan", str(tmp_path / "nao-existe.json")]) == 0
+def test_fix_follows_the_policy_and_refreshes_the_build(tmp_path):
+    arm = _scan(arch="arm64", pypi=[_pkg("PyJWT", "2.10.1", _vuln("GHSA-jwt-arm", "HIGH", "2.13.0"))],
+                debian={"fixes": []})
+    args = _files(tmp_path, [_scan(), arm]) + ["--scan", str(tmp_path / "nao-existe.json")]
+    assert vuln_fix.main(args) == 0
     requirements = (tmp_path / "requirements.txt").read_text()
-    assert "PyJWT==2.16.0" in requirements, "a maior correção entre as arquiteturas"
+    assert "PyJWT==2.13.0" in requirements, "a menor versão que corrige os avisos sérios (o MODERATE fica de fora)"
     assert "urllib3>=2.6.0,<3" in requirements
-    assert "cryptography>=44,<47" in requirements, "teto: não mexe, vai para a issue"
+    assert "cryptography>=50.0.0,<51" in requirements, "raise_ceiling: o teto sobe"
+    assert "pandas==2.2.3" in requirements, "hold: congelado"
     assert "seleniumbase>=4.48.4" in requirements and "pip" not in requirements.split(vuln_fix.SECTION)[0]
     assert requirements.rstrip().endswith(f"{vuln_fix.SECTION}\nJinja2>=3.1.6"), "dependência indireta: piso na seção"
+    assert "bs4-low" not in requirements, "LOW fica abaixo da política"
     assert "requests>=2.32.3  # HTTP" in requirements, "comentários e linhas intactos"
 
     dockerfile = (tmp_path / "Dockerfile").read_text()
-    token = dockerfile.split('SECURITY_REFRESH="')[1].split('"')[0]
-    assert len(token) == 12
-    outputs = _outputs(tmp_path)
-    assert outputs == {"changed": "true", "fixes": "5", "compromised": "0", "manual": "3", "status": "ok"}
+    assert len(dockerfile.split('SECURITY_REFRESH="')[1].split('"')[0]) == 12
+    # PyJWT, urllib3, cryptography, Jinja2 + pip (rebuild) + Debian openssl (HIGH) e shadow (DSA); tar (LOW) não
+    assert _outputs(tmp_path) == {"changed": "true", "fixes": "7", "compromised": "0", "manual": "3", "status": "ok"}
     pr = (tmp_path / "pr.md").read_text()
-    assert "Debian `openssl`" in pr and "PyJWT==2.16.0" in pr and "(só rebuild)" in pr
+    assert "Debian `openssl`" in pr and "DEBIAN-CVE-1" in pr and "DEBIAN-CVE-2" not in pr
+    assert "Debian `shadow`" in pr and "Debian `tar`" not in pr
+    assert "(só rebuild)" in pr and "só avisos HIGH ou acima" in pr and "Só faça o merge com o CI verde" in pr
     issue = (tmp_path / "issue.md").read_text()
-    assert "fora do teto `<47`" in issue and "canário do nightly" in issue and "GHSA-pdf" in issue
+    assert "`pandas` 2.2.3 congelado pela política (scripts antigos): GHSA-pd (HIGH)" in issue
+    assert "canário do nightly" in issue and "GHSA-lx" in issue
+    assert "GHSA-pdf" not in issue, "MODERATE sem correção não vira cobrança"
 
     # mesmo conjunto de correções = mesmo valor: nada muda (o PR não é reaberto à toa)
     (tmp_path / "out.txt").unlink()
-    args = ["--scan", str(tmp_path / "scan0.json"), "--scan", str(tmp_path / "scan1.json"),
-            "--requirements", str(tmp_path / "requirements.txt"), "--dockerfile", str(tmp_path / "Dockerfile"),
-            "--github-output", str(tmp_path / "out.txt")]
-    vuln_fix.main(args)
+    vuln_fix.main([a for a in args if a not in ("--pr-body", "--issue-body")
+                   and not a.endswith((".md",))])
     assert _outputs(tmp_path)["changed"] == "false"
     assert (tmp_path / "Dockerfile").read_text() == dockerfile
+
+
+def test_accepted_advisories_stop_counting_until_they_expire(tmp_path):
+    policy = {**POLICY, "accept": [{"id": "CVE-JWT", "until": "2026-12-31", "reason": "scripts usam a 2.10"},
+                                   {"id": "GHSA-lx", "until": "2026-11-30", "reason": "venceu"}]}
+    scan = _scan(debian={"fixes": []}, pypi=[
+        _pkg("PyJWT", "2.10.1", _vuln("GHSA-jwt-c", "CRITICAL", "2.12.0", aliases=["CVE-JWT"])),
+        _pkg("lxml", "5.0", _vuln("GHSA-lx", "CRITICAL", None))])
+    vuln_fix.main(_files(tmp_path, [scan], policy))
+    assert "PyJWT==2.10.1" in (tmp_path / "requirements.txt").read_text(), "aceito pelo alias, até 31/12"
+    assert _outputs(tmp_path)["fixes"] == "0"
+    issue = (tmp_path / "issue.md").read_text()
+    assert "GHSA-lx" in issue and "aceite de `GHSA-lx` venceu em 2026-11-30" in issue
+
+
+def test_policy_validation(tmp_path):
+    (tmp_path / "p.json").write_text(json.dumps({"min_severity": "URGENTE"}))
+    with pytest.raises(SystemExit):
+        vuln_fix.load_policy(tmp_path / "p.json")
+    (tmp_path / "p.json").write_text(json.dumps({"accept": [{"id": "X", "until": "amanhã"}]}))
+    with pytest.raises(SystemExit):
+        vuln_fix.load_policy(tmp_path / "p.json")
+    assert vuln_fix.load_policy(tmp_path / "nao-existe.json")["min_severity"] == "HIGH"
+
+
+def test_repository_policy():
+    """scripts/vuln-policy.json: o que o mantenedor decidiu (scripts antigos e o teto do cryptography)."""
+    policy = vuln_fix.load_policy(ROOT / "scripts" / "vuln-policy.json")
+    assert policy["min_severity"] in ("HIGH", "CRITICAL")
+    assert {"pandas", "pypdf2"} <= set(policy["hold"])
+    assert "cryptography" in policy["raise_ceiling"]
+    requirements = {vuln_fix.normalize(vuln_fix.REQUIREMENT.match(line)["name"])
+                    for line in (ROOT / "requirements.txt").read_text().splitlines()
+                    if line.strip() and not line.startswith("#")}
+    for name in [*policy["hold"], *policy["raise_ceiling"]]:
+        assert name in requirements, f"{name} na política, mas não no requirements.txt"
 
 
 def test_fix_excludes_compromised_versions(tmp_path):
@@ -425,15 +511,19 @@ def test_fix_excludes_compromised_versions(tmp_path):
          "whole_package": False},
         {"package": "squat", "version": "0.1", "ids": ["MAL-1"], "exclude": [], "whole_package": True},
         {"package": "transitive-evil", "version": "2.0", "ids": ["MAL-2"], "exclude": ["2.0"],
+         "whole_package": False},
+        {"package": "pandas", "version": "2.2.3", "ids": ["MAL-3"], "exclude": ["2.2.3"],
          "whole_package": False}])
-    vuln_fix.main(_files(tmp_path, [scan]))
+    vuln_fix.main(_files(tmp_path, [scan], {**POLICY, "min_severity": "CRITICAL",
+                                            "accept": [{"id": "MAL-2", "until": "2099-01-01"}]}))
     requirements = (tmp_path / "requirements.txt").read_text()
     assert "evil-pkg>=1.0,!=1.0.1,!=1.0.2" in requirements
-    assert "transitive-evil!=2.0" in requirements
+    assert "transitive-evil!=2.0" in requirements, "comprometido ignora severidade e aceite"
     outputs = _outputs(tmp_path)
-    assert outputs["compromised"] == "3" and outputs["changed"] == "true"
+    assert outputs["compromised"] == "4" and outputs["changed"] == "true"
     issue = (tmp_path / "issue.md").read_text()
     assert "Dependência comprometida" in issue and "remover da imagem" in issue
+    assert "⛔ `pandas` 2.2.3 (MAL-3): congelado pela política" in issue
 
 
 def test_fix_does_nothing_when_osv_was_unavailable(tmp_path):
@@ -445,8 +535,7 @@ def test_fix_does_nothing_when_osv_was_unavailable(tmp_path):
 
 
 def test_fix_rejects_unexpected_version_strings(tmp_path):
-    scan = _scan(debian={"fixes": []}, pypi=[{"package": "urllib3", "version": "2.5.0", "unfixed": [],
-                                               "target": "2.6.0\nmalicious==1", "vulns": [{"id": "X"}]}])
+    scan = _scan(debian={"fixes": []}, pypi=[_pkg("urllib3", "2.5.0", _vuln("X", "HIGH", "2.6.0\nmalicious==1"))])
     vuln_fix.main(_files(tmp_path, [scan]))
     assert (tmp_path / "requirements.txt").read_text() == REQUIREMENTS
     assert "formato inesperado" in (tmp_path / "issue.md").read_text()
@@ -518,7 +607,33 @@ def test_ci_and_release_block_compromised_dependencies(name, job, image, before)
         assert scan < push, "dependência comprometida não pode ser publicada"
 
 
+def test_gate_runs_the_script_compatibility_scenario():
+    gate = (ROOT / "scripts" / "test-image.sh").read_text()
+    assert "/repo/tests/image/test_python_compat.py /repo/tests/image/compat" in gate
+    assert ":scenario_python_compat\"" in gate
+    assert (ROOT / "tests" / "image" / "compat" / "README.md").is_file()
+
+
 def test_scripts_are_executable():
     import os
     for name in ("vuln-scan.py", "vuln-fix.py"):
         assert os.access(ROOT / "scripts" / name, os.X_OK), name
+
+
+def test_last_affected_is_solved_by_a_higher_target(tmp_path):
+    """Aviso sem "fixed", só "last_affected" (ex.: PYSEC-2025-183 no PyJWT 2.10.1): a versão-alvo de outro aviso
+    acima dele resolve; sozinho, vai para a issue dizendo que qualquer versão acima resolve."""
+    record = {"affected": [{"package": {"name": "PyJWT", "ecosystem": "PyPI"},
+                            "ranges": [{"type": "ECOSYSTEM",
+                                        "events": [{"introduced": "0"}, {"last_affected": "2.10.1"}]}]}]}
+    assert vuln_scan.last_affected(record, "pyjwt", "PyPI", "2.10.1", vuln_scan.pypi_compare) == "2.10.1"
+    assert vuln_scan.last_affected(record, "pyjwt", "PyPI", "2.11", vuln_scan.pypi_compare) is None
+    disputed = {**_vuln("PYSEC-jwt", "HIGH", None), "last_affected": "2.10.1"}
+    scan = _scan(debian={"fixes": []}, pypi=[_pkg("PyJWT", "2.10.1", _vuln("GHSA-jwt-c", "CRITICAL", "2.12.0"),
+                                                  disputed),
+                                             _pkg("urllib3", "2.5.0", {**_vuln("PYSEC-u", "HIGH", None),
+                                                                       "last_affected": "2.5.0"})])
+    vuln_fix.main(_files(tmp_path, [scan]))
+    issue = (tmp_path / "issue.md").read_text()
+    assert "PYSEC-jwt" not in issue
+    assert "PYSEC-u (afetado até 2.5.0: qualquer versão acima resolve)" in issue

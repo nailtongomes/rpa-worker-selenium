@@ -742,7 +742,9 @@ browsers/drivers/pip) e os **comandos de rollback** para a versão anterior.
 Vulnerabilidades: uma rotina diária ([`security.yml`](.github/workflows/security.yml)) confere a `:latest` e a
 `:latest-arm64` na base [OSV](https://osv.dev) (pacotes Debian e Python), abre um PR com as versões corrigidas
 (`requirements.txt` e `ARG SECURITY_REFRESH`, que reconstrói com `apt-get upgrade`) e uma issue quando precisa de
-uma pessoa. Dependência comprometida (pacote malicioso) reprova o CI e o release. Detalhes em
+uma pessoa. Só avisos HIGH/CRITICAL contam, e pacotes que os scripts antigos precisam ficam congelados
+([`scripts/vuln-policy.json`](scripts/vuln-policy.json)); o PR só deve ser mesclado com o CI verde, que inclui o
+cenário de compatibilidade dos scripts. Dependência comprometida (pacote malicioso) reprova o CI e o release. Detalhes em
 [docs/VULNERABILITIES.md](docs/VULNERABILITIES.md).
 
 Rollback: troque `:latest` pela tag anterior no seu compose/Kestra

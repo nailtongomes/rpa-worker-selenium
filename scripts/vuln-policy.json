@@ -1,0 +1,12 @@
+{
+  "_doc": "Política da rotina de vulnerabilidades (scripts/vuln-fix.py, docs/VULNERABILITIES.md). min_severity: abaixo disso nada muda nem abre issue (só aparece no resumo). hold: pacotes que a rotina nunca muda (motivo). raise_ceiling: pacotes cujo teto (<X) pode subir para chegar na versão corrigida; o CI do PR diz se gera conflito. accept: aviso aceito até a data (id do aviso ou alias, motivo); vencido, volta a cobrar. Dependência comprometida (MAL-) ignora min_severity e accept.",
+  "min_severity": "HIGH",
+  "hold": {
+    "pandas": "scripts antigos dependem da 2.2.x",
+    "PyPDF2": "scripts antigos usam a API do PyPDF2 3.0 (o sucessor é o pypdf)"
+  },
+  "raise_ceiling": {
+    "cryptography": "o teto só evita conflito com outras bibliotecas; o CI do PR confere"
+  },
+  "accept": []
+}

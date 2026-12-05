@@ -36,6 +36,23 @@ Exit code: 0 nada a reprovar, 1 condição de `--fail-on` encontrada, 2 erro de 
 do ar. No CI e no release, `--allow-unavailable` transforma o 3 em aviso: uma queda do OSV não segura um
 release, e a rotina diária confere de novo.
 
+## O que conta: a política (`scripts/vuln-policy.json`)
+
+A imagem tem centenas de avisos sem importância prática. A rotina só age no que é sério e respeita as versões que
+os scripts antigos precisam:
+
+| Campo | Hoje | Efeito |
+|---|---|---|
+| `min_severity` | `HIGH` | só avisos HIGH/CRITICAL (classificação do GitHub; senão a nota CVSS 3; senão a urgência do Debian) mudam algo ou abrem issue. No Debian, um DSA (aviso de segurança do Debian) também conta. O resto só aparece no resumo do run |
+| `hold` | `pandas`, `PyPDF2` | a rotina nunca muda o pacote: aviso sério nele vai para a issue, com o motivo |
+| `raise_ceiling` | `cryptography` | o teto (`<47`) pode subir para a próxima major da versão corrigida (`>=50.0.0,<51`); o CI do PR diz se isso gera conflito |
+| `accept` | vazio | `{"id": "GHSA-...", "until": "AAAA-MM-DD", "reason": "..."}`: aviso aceito até a data (vale o id ou um alias, como o CVE); vencido, volta a cobrar na issue |
+
+Dependência comprometida ignora `min_severity` e `accept`: sempre reprova o CI e o release.
+
+Um aviso sem versão corrigida, mas com "última versão afetada" (ex.: o `PYSEC-2025-183` do PyJWT, contestado pelo
+mantenedor, afetado até a 2.10.1), é resolvido por qualquer versão acima dela.
+
 ## Como a correção é tentada (`scripts/vuln-fix.py`)
 
 O bot só edita dois arquivos e nunca publica nem faz merge:
@@ -60,14 +77,42 @@ fecha o PR.
 
 ### O que fica para uma pessoa (issue "🛡️ Vulnerabilidades na imagem: ação necessária")
 
-- versão corrigida acima de um teto do `requirements.txt` (ex.: `cryptography>=44,<47` e correção na 50);
+- pacote congelado (`hold`) com aviso sério;
+- versão corrigida acima de um teto do `requirements.txt` que não está em `raise_ceiling`;
 - pin que não é a versão que roda (outro pacote instala por cima, como o `psutil==6.1.0`);
 - SeleniumBase: o pin só sobe depois do canário do nightly;
-- aviso sem versão corrigida (ex.: `PyPDF2`, descontinuado: o caminho é migrar para o `pypdf`);
+- aviso sério sem versão corrigida;
+- aceite (`accept`) vencido;
 - pacote malicioso em todas as versões (typosquat): remover da imagem;
 - OSV fora do ar, ou PR que o `GITHUB_TOKEN` não conseguiu abrir.
 
 A issue é atualizada a cada run e fechada quando não houver mais nada a fazer.
+
+## Quando a versão segura quebra os scripts
+
+O PR da rotina só deve ser mesclado com o CI verde. O CI roda o portão inteiro, inclusive o cenário
+**compatibilidade dos scripts** (`tests/image/test_python_compat.py` e o que você puser em
+`tests/image/compat/`), que repete as chamadas dos scripts de produção nas bibliotecas da imagem. Quanto mais
+fiel ao que os scripts fazem, mais cedo uma quebra aparece no PR em vez de em produção.
+
+Se o PR ficar vermelho, ou se você souber que a versão nova quebra um script:
+
+1. **Não faça o merge.** A `:latest` continua como está.
+2. **Corrija na imagem sem mudar a API**, quando a quebra for um bug da biblioteca e não da versão nova em si
+   (exemplo real: o openssl 3.5.10 do Debian, que corrige avisos HIGH, quebra a detecção de versão do `oscrypto`
+   1.3.0, o último do PyPI; o portão pegou no PR e no nightly antes de publicar).
+3. **Congele o pacote** (`hold`) e **aceite o aviso com prazo** (`accept`), com o motivo: a issue para de cobrar e
+   volta quando o prazo vencer. Use o prazo para adaptar os scripts.
+4. **Reduza a exposição** enquanto o aviso estiver aceito: muitos avisos só valem para entrada não confiável
+   (PDF, planilha ou token vindo de fora) ou para uma função específica; confira no aviso se os scripts usam
+   esse caminho.
+5. **Imagem congelada para scripts legados:** se só alguns scripts precisam da versão antiga, eles podem rodar
+   numa tag fixa enquanto os demais seguem a `:latest`. O cleanup do GHCR não apaga tags `deploy-*`:
+   ```bash
+   docker buildx imagetools create -t ghcr.io/nailtongomes/rpa-worker-selenium:deploy-legado \
+     ghcr.io/nailtongomes/rpa-worker-selenium:sha-<versão-que-funciona>
+   ```
+   Essa tag não recebe mais correção nenhuma: use pelo menor tempo possível.
 
 ## Dependência comprometida: o que fazer
 

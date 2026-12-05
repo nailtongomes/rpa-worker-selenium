@@ -285,14 +285,55 @@ def is_malicious(record: dict) -> bool:
     return any(i.startswith("MAL-") for i in [record.get("id", ""), *record.get("aliases", [])])
 
 
+LEVELS = ("LOW", "MODERATE", "HIGH", "CRITICAL")
+_LEVEL_ALIASES = {"MEDIUM": "MODERATE", "IMPORTANT": "HIGH", "UNIMPORTANT": "LOW", "NEGLIGIBLE": "LOW"}
+_CVSS3 = {"AV": {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}, "AC": {"L": 0.77, "H": 0.44},
+          "UI": {"N": 0.85, "R": 0.62}, "CIA": {"H": 0.56, "L": 0.22, "N": 0.0}}
+
+
+def level_rank(level: str) -> int:
+    """LOW=0 ... CRITICAL=3; desconhecido = -1."""
+    level = _LEVEL_ALIASES.get(str(level).upper(), str(level).upper())
+    return LEVELS.index(level) if level in LEVELS else -1
+
+
+def _roundup(value: float) -> float:
+    integer = round(value * 100000)
+    return integer / 100000.0 if integer % 10000 == 0 else (integer // 10000 + 1) / 10.0
+
+
+def cvss3_score(vector: str) -> float | None:
+    """Nota base de um vetor CVSS 3.x (especificação do FIRST); None se o vetor não for 3.x válido."""
+    if not vector.startswith("CVSS:3"):
+        return None
+    try:
+        m = dict(part.split(":", 1) for part in vector.split("/")[1:])
+        changed = m["S"] == "C"
+        pr = {"N": 0.85, "L": 0.68 if changed else 0.62, "H": 0.5 if changed else 0.27}[m["PR"]]
+        iss = 1 - (1 - _CVSS3["CIA"][m["C"]]) * (1 - _CVSS3["CIA"][m["I"]]) * (1 - _CVSS3["CIA"][m["A"]])
+        impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15 if changed else 6.42 * iss
+        exploitability = 8.22 * _CVSS3["AV"][m["AV"]] * _CVSS3["AC"][m["AC"]] * pr * _CVSS3["UI"][m["UI"]]
+    except (KeyError, ValueError):
+        return None
+    if impact <= 0:
+        return 0.0
+    total = 1.08 * (impact + exploitability) if changed else impact + exploitability
+    return _roundup(min(total, 10))
+
+
 def severity(record: dict) -> str:
+    """LOW/MODERATE/HIGH/CRITICAL (GitHub; senão a nota CVSS 3; senão a urgência do Debian) ou "—"."""
     level = (record.get("database_specific") or {}).get("severity")
-    if level:
-        return str(level).upper()
+    if level and level_rank(level) >= 0:
+        return LEVELS[level_rank(level)]
+    for item in record.get("severity") or []:
+        score = cvss3_score(item.get("score", ""))
+        if score is not None and score > 0:
+            return "CRITICAL" if score >= 9 else "HIGH" if score >= 7 else "MODERATE" if score >= 4 else "LOW"
     for affected in record.get("affected", []):
-        urgency = (affected.get("ecosystem_specific") or {}).get("urgency")
-        if urgency and urgency != "not yet assigned":
-            return str(urgency)
+        urgency = str((affected.get("ecosystem_specific") or {}).get("urgency") or "").rstrip("*").upper()
+        if level_rank(urgency) >= 0:
+            return LEVELS[level_rank(urgency)]
     return "—"
 
 
@@ -324,6 +365,25 @@ def fixed_version(record: dict, name: str, ecosystem: str, version: str, compare
                             best = fix
                     introduced = None
     return best
+
+
+def last_affected(record: dict, name: str, ecosystem: str, version: str, compare) -> str | None:
+    """Última versão afetada do intervalo que contém ``version`` (aviso sem "fixed": qualquer versão acima resolve)."""
+    for affected in _affected_entries(record, name, ecosystem):
+        for rng in affected.get("ranges", []):
+            if rng.get("type") not in ("ECOSYSTEM", "SEMVER"):
+                continue
+            introduced = None
+            for event in rng.get("events", []):
+                if "introduced" in event:
+                    introduced = event["introduced"]
+                elif introduced is not None and ("fixed" in event or "last_affected" in event):
+                    start_ok = introduced == "0" or compare(version, introduced) >= 0
+                    last = event.get("last_affected")
+                    if last and start_ok and compare(version, last) <= 0:
+                        return last
+                    introduced = None
+    return None
 
 
 def affected_versions(record: dict, name: str, ecosystem: str) -> list[str]:
@@ -383,7 +443,8 @@ def analyze_pypi(packages: list[dict], osv: Osv) -> tuple[list[dict], list[dict]
         for record in _dedupe([r for r in records if not is_malicious(r)]):
             vulns.append({"id": record.get("id", ""), "aliases": record.get("aliases", []),
                           "severity": severity(record), "summary": (record.get("summary") or "")[:160],
-                          "fixed": fixed_version(record, name, "PyPI", version, pypi_compare)})
+                          "fixed": fixed_version(record, name, "PyPI", version, pypi_compare),
+                          "last_affected": last_affected(record, name, "PyPI", version, pypi_compare)})
         if not vulns:
             continue
         fixes = [v["fixed"] for v in vulns if v["fixed"]]
@@ -391,8 +452,10 @@ def analyze_pypi(packages: list[dict], osv: Osv) -> tuple[list[dict], list[dict]
         for fix in fixes:
             if target is None or pypi_compare(fix, target) > 0:
                 target = fix
+        unfixed = [v["id"] for v in vulns if not v["fixed"]
+                   and not (target and v["last_affected"] and pypi_compare(target, v["last_affected"]) > 0)]
         vulnerable.append({"package": name, "version": version, "vulns": vulns, "target": target,
-                           "unfixed": [v["id"] for v in vulns if not v["fixed"]]})
+                           "unfixed": unfixed})
     return vulnerable, compromised
 
 
@@ -429,16 +492,16 @@ def analyze_debian(inventory: dict, osv: Osv) -> dict:
 
     details = osv.vulns({i for name in candidates for i in found[name]})
     for name, candidate in sorted(candidates.items()):
-        fixed_ids, levels = [], set()
+        levels = {}
         for vuln_id in found[name]:
             record = details[vuln_id]
             fix = fixed_version(record, name, ecosystem, sources[name], dpkg_compare)
             if fix and dpkg_compare(candidate, fix) >= 0:
-                fixed_ids.append(vuln_id)
-                levels.add(severity(record))
-        if fixed_ids:
+                levels[vuln_id] = severity(record)
+        if levels:
+            worst = max(levels.values(), key=level_rank)
             report["fixes"].append({"source": name, "installed": sources[name], "candidate": candidate,
-                                    "ids": sorted(fixed_ids), "severity": ", ".join(sorted(levels))})
+                                    "ids": sorted(levels), "levels": levels, "severity": worst})
     return report
 
 
@@ -496,11 +559,11 @@ def markdown(result: dict) -> str:
             lines.append("  - correções disponíveis no apt: não conferidas (`--no-apt`)")
         elif debian["fixes"]:
             lines += [f"  - **{len(debian['fixes'])} com correção já no apt** (rebuild com `apt-get upgrade` corrige)",
-                      "", "| Pacote fonte | Instalada | No apt | Avisos corrigidos |", "|---|---|---|---|"]
+                      "", "| Pacote fonte | Instalada | No apt | Pior | Avisos corrigidos |", "|---|---|---|---|---|"]
             for item in debian["fixes"][:TABLE_ROWS]:
                 ids = ", ".join(item["ids"][:6]) + (f" (+{len(item['ids']) - 6})" if len(item["ids"]) > 6 else "")
                 lines.append(f"| {_cell(item['source'])} | {_cell(item['installed'])} | {_cell(item['candidate'])} "
-                             f"| {_cell(ids)} |")
+                             f"| {_cell(item['severity'])} | {_cell(ids)} |")
             lines.append("")
         else:
             lines.append("  - nenhuma correção esperando no apt")
