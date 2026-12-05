@@ -137,6 +137,9 @@
       <div class="card"><h3>Publicação testada</h3><p>Cada release só é publicado depois de um portão de testes na própria
         imagem: A1 com mTLS, relay, browsers, PJeOffice e o contrato da imagem. Cada versão tem digest e comando de
         rollback.</p></div>
+      <div class="card"><h3>Dependências vigiadas</h3><p>Todo dia, os pacotes Debian e Python da imagem publicada são
+        conferidos na base pública OSV: a correção chega num PR testado, e uma dependência comprometida (pacote
+        malicioso) impede a publicação.</p></div>
     </div>
   </div>
 </section>

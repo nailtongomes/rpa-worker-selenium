@@ -136,3 +136,5 @@ footer p { margin: 6px 0; }
 dd code { overflow-wrap: anywhere; }
 /* Blocos de 4 cartões: 2 x 2 no desktop, sem cartão sobrando numa linha */
 .problem, .grid.two { grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }
+/* Número ímpar de cartões em duas colunas: o último ocupa a linha toda */
+.grid.two > .card:last-child:nth-child(odd) { grid-column: 1 / -1; }

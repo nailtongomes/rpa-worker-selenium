@@ -88,9 +88,16 @@ jobs:
       - name: Quality gate (scripts/test-image.sh)
         run: scripts/test-image.sh rpa-worker:ci test-results
 
+      # Aviso de pacote malicioso (OSV) na imagem reprova o PR; as outras vulnerabilidades só vão
+      # para o resumo (a rotina diária, security.yml, abre o PR de correção). OSV fora do ar = aviso.
+      - name: Compromised dependencies (scripts/vuln-scan.py)
+        run: |
+          scripts/vuln-scan.py --image rpa-worker:ci --no-apt --fail-on compromised --allow-unavailable \
+            --markdown test-results/vulnerabilities.md --json test-results/vulnerabilities.json
+
       - name: Test summary
         if: always()
-        run: cat test-results/summary.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+        run: cat test-results/summary.md test-results/vulnerabilities.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
 
       # Informative only: depends on an external site and a score, never blocks
       - name: ClearCote fingerprint audit (informative)

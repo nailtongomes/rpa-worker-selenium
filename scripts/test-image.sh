@@ -125,6 +125,11 @@ scenario_a1_certificate() {
             /repo/tests/image/test_preflight.py"
 }
 
+scenario_python_compat() {
+    run_in_image "$IMAGE" bash -c \
+        "$PYTEST --junitxml=/results/junit-compat.xml /repo/tests/image/test_python_compat.py /repo/tests/image/compat"
+}
+
 scenario_downloads_incognito() {
     # Problema conhecido: com uc=True + incognito=True o Browser.setDownloadBehavior não vale (janela "Salvar
     # arquivo" ou download perdido). Confere que ele continua lá e que o contorno dos scripts
@@ -953,6 +958,7 @@ SCENARIOS=(
     "browsers headless sem display:scenario_headless_no_display"
     "serviços + browsers + integração (Xvfb/OpenBox/PJeOffice/VNC/noVNC):scenario_full_services"
     "certificado A1 (ICP de teste, .p7s, PAdES, Java, browsers com mTLS):scenario_a1_certificate"
+    "compatibilidade dos scripts (PyPDF2, pandas, PyMuPDF, PyJWT, cryptography, requests... e tests/image/compat):scenario_python_compat"
     "downloads no modo anônimo (uc+incognito - o problema continua e o contorno funciona):scenario_downloads_incognito"
     "receita shutup-and-run (teste-a1.json com 1 CPU, 2 GB e certificado repassado):scenario_recipe_shutup_and_run"
     "relay de saída (EGRESS_PROXY_URL - todo o tráfego, DNS, WebRTC, A1):scenario_egress_relay"
