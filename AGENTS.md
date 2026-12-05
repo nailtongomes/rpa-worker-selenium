@@ -59,6 +59,7 @@ Para conferir se uma mudança alterou o contrato, compare snapshots
 | `image/app/pjeoffice_check.py` | o PJeOffice assina? Chrome clica em "Testar" na página local dele (127.0.0.1:8800), xdotool responde a senha; usado pelo `a1_check` com `USE_PJEOFFICE=1` |
 | `image/icp-brasil/` | raízes (fingerprint fixado) + ACs oficiais da ICP-Brasil (ITI) → `/opt/icp-brasil`; só para validar cadeia do A1, fora do trust store |
 | `image/patch_chromedriver.py` | usado só no build (montado com `--mount=type=bind` na camada que copia o ChromeDriver; nunca entra na imagem) |
+| `image/patch_oscrypto.py` | usado só no build (montado na camada do `pip install`): corrige a regex de versão do OpenSSL do oscrypto 1.3.0, que recusa o openssl 3.5.10 do Debian (corrigido no repositório do oscrypto, sem release); sai quando houver release novo no PyPI |
 | `legacy/` | Dockerfiles anteriores, só referência (nenhum workflow os usa): `Dockerfile.trixie` (antes da imagem enxuta, 3,8 GB) e `Dockerfile.trixie-base-completa` (runtime em `debian:trixie` em vez da slim) |
 | `.dockerignore` | **allowlist**: só `requirements.txt` e `image/` entram no contexto |
 | `tests/unit/` | testes rápidos no host (sem Docker) — rodam com `pytest` |

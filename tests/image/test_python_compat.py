@@ -186,7 +186,12 @@ def test_parsing_and_time_helpers():
     assert yaml.safe_load("tribunal: TJRN\nvaras: [1, 2]") == {"tribunal": "TJRN", "varas": [1, 2]}
 
 
-def test_signing_libraries_import():
-    """endesive (PAdES) e oscrypto carregam com o cryptography da imagem."""
+def test_signing_libraries():
+    """endesive (PAdES) carrega; oscrypto lê a versão do OpenSSL da imagem e assina (o openssl 3.5.10 quebrava a
+    detecção de versão do oscrypto 1.3.0: image/patch_oscrypto.py)."""
     from endesive.pdf import cms  # noqa: F401
-    from oscrypto import asymmetric  # noqa: F401
+    from oscrypto import asymmetric
+
+    public, private = asymmetric.generate_pair("rsa", bit_size=2048)
+    signature = asymmetric.rsa_pkcs1v15_sign(private, b"documento", "sha256")
+    asymmetric.rsa_pkcs1v15_verify(public, signature, b"documento", "sha256")

@@ -482,6 +482,8 @@ fi
 # SELENIUMBASE_VERSION=latest keeps that old behaviour (pip install --upgrade).
 # Any new value for SELENIUMBASE_REFRESH busts the cache of this layer; the
 # release workflow passes the run id (the other unpinned packages refresh).
+# patch_oscrypto.py (mounted, never in the image) fixes oscrypto 1.3.0's OpenSSL version
+# regex, which rejects two-digit patch releases such as 3.5.10 (fixed upstream, unreleased).
 # websockify (noVNC), removing the pandas/numpy test suites and the chown to
 # rpauser also happen HERE: doing any of them in a later layer would store a
 # second copy of every touched file (the old separate chown cost ~670 MB).
@@ -490,6 +492,7 @@ COPY requirements.txt .
 ARG SELENIUMBASE_REFRESH=""
 ARG SELENIUMBASE_VERSION=4.59.2
 RUN --mount=type=cache,target=/root/.cache/pip \
+    --mount=type=bind,source=image/patch_oscrypto.py,target=/tmp/patch_oscrypto.py \
     apt-get update \
  && apt-get install -y --no-install-recommends build-essential python3-dev \
  && pip install --upgrade pip \
@@ -500,6 +503,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     fi \
  && if [ "$ENABLE_NOVNC" = "1" ]; then pip install websockify; fi \
  && pip show seleniumbase | grep -E '^(Name|Version):' \
+ && python3 /tmp/patch_oscrypto.py \
  && find /opt/venv/lib/python*/site-packages/pandas /opt/venv/lib/python*/site-packages/numpy \
         -type d -name tests -prune -exec rm -rf {} + \
  ; RC=$? ; \

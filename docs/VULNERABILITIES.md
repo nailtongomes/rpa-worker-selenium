@@ -100,7 +100,8 @@ Se o PR ficar vermelho, ou se você souber que a versão nova quebra um script:
 1. **Não faça o merge.** A `:latest` continua como está.
 2. **Corrija na imagem sem mudar a API**, quando a quebra for um bug da biblioteca e não da versão nova em si
    (exemplo real: o openssl 3.5.10 do Debian, que corrige avisos HIGH, quebra a detecção de versão do `oscrypto`
-   1.3.0, o último do PyPI; o portão pegou no PR e no nightly antes de publicar).
+   1.3.0, o último do PyPI; o portão pegou no PR e no nightly antes de publicar, e a regex de versão do oscrypto é
+   corrigida no build por `image/patch_oscrypto.py`, a mesma correção que o repositório do oscrypto já tem).
 3. **Congele o pacote** (`hold`) e **aceite o aviso com prazo** (`accept`), com o motivo: a issue para de cobrar e
    volta quando o prazo vencer. Use o prazo para adaptar os scripts.
 4. **Reduza a exposição** enquanto o aviso estiver aceito: muitos avisos só valem para entrada não confiável

@@ -218,3 +218,13 @@ def test_pyautogui_screenshots_work_on_xvfb(dockerfile_text):
     runtime = dockerfile_text.split("FROM debian:trixie-slim\n", 1)[1]
     assert re.search(r"^\s+scrot \\$", runtime, re.M)
     assert re.search(r"^\s+XDG_SESSION_TYPE=x11 \\$", runtime, re.M)
+
+
+def test_oscrypto_patch_is_build_only_and_in_the_pip_layer(dockerfile_text):
+    """image/patch_oscrypto.py corrige a regex de versão do OpenSSL do oscrypto 1.3.0 na MESMA camada do pip
+    (senão a venv ganharia uma segunda cópia dos arquivos) e nunca entra na imagem."""
+    assert "COPY image/patch_oscrypto.py" not in dockerfile_text
+    pip = next(b for b in _run_blocks(dockerfile_text) if "pip install -r requirements.txt" in b)
+    assert "source=image/patch_oscrypto.py,target=/tmp/patch_oscrypto.py" in pip
+    assert pip.index("pip install -r requirements.txt") < pip.index("python3 /tmp/patch_oscrypto.py") \
+        < pip.index("chown -R rpauser:rpauser /opt/venv")
