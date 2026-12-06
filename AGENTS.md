@@ -137,14 +137,22 @@ configuração do PJeOffice como estava.
 **Mexer no relay de saída:** com `EGRESS_PROXY_URL` definido, **nada** pode sair direto: não
 adicione downloads antes de `setup_egress_proxy` no `main()` do entrypoint, nem fallback direto no
 repassador. A senha do relay nunca vai para log, variáveis exportadas ou `repr`. Valide com
-`tests/image/test_egress.py` e os cenários de relay do `test-image.sh`.
+`tests/image/test_egress.py` e os cenários de relay do `test-image.sh`. `HTTP(S)_PROXY`/`ALL_PROXY` definidos à
+mão (`guard_manual_proxy`, no topo de `setup_egress_proxy`) sempre ganham o loopback no `NO_PROXY`/`no_proxy`: o
+Selenium fala com o ChromeDriver em `http://localhost:<porta>` e, sem isso, manda a conexão ao proxy (o relay
+recusa e o webdriver nem abre). Sem `EGRESS_PROXY_URL`, o proxy à mão é conferido na partida (`check_manual_proxy`,
+`egress_fail`: para com `EGRESS_REQUIRED=1`); com ele, é trocado pelo repassador. Valores nunca vão para o log.
 
 **Atualizar as ACs da ICP-Brasil:** `scripts/update-icp-brasil.py` (baixa do ITI, confere o SHA-512
 publicado, o fingerprint das raízes e a cadeia de cada AC). O nightly avisa quando o ITI muda. Raiz nova
 exige conferir o fingerprint e fixá-lo no script **e** em `tests/unit/test_a1cert.py`.
 
-**Logs com URL:** nunca registre `SCRIPT_URL`/`HELPER_URLS`/URLs de usuário cruas: use `mask_url`
-(bash, entrypoint) ou `script_downloader.mask_url`/`mask_text` (Python).
+**Logs com URL:** nunca registre `SCRIPT_URL`/`HELPER_URLS`/`CHROME_PROFILE_URL`/URLs de usuário cruas: use
+`mask_url` (bash, entrypoint) ou `script_downloader.mask_url`/`mask_text` (Python). O formato é esquema, host e o
+nome do arquivo baixado (`https://***@host/…/job.py?***`): o caminho costuma ser o segredo (Gist secreto,
+repositório privado, webhook) e some, assim como usuário/senha, query e um último segmento sem extensão. Preflight e
+`egress_check` usam `keep_path=True` (sistemas do tribunal: caminho visível, só senha e valores da query
+mascarados). URL para o `curl` vai pelo stdin (`curl_config_url ... | curl --config -`), nunca no argv.
 
 **Mexer nas receitas (`recipes/`):** elas são copiadas e rodadas como estão. As do shutup-and-run seguem o
 contrato dele (campos aceitos, `cpu` ≤ 1 e `memory` ≤ 2g do perfil `shared-pc`, certificado nos caminhos fixos
@@ -387,5 +395,8 @@ noVNC → VNC) devem checar a dependência e pular com aviso, não falhar.
 - [x] **Vulnerabilidades:** rotina diária na base OSV (`security.yml`, `scripts/vuln-scan.py`), correção automática
   em PR (`scripts/vuln-fix.py`: versões corrigidas no `requirements.txt`, `ARG SECURITY_REFRESH` + `apt-get upgrade`),
   issue para o que precisa de gente e dependência comprometida bloqueando CI e release.
+- [x] **URLs e proxy à mão:** `SCRIPT_URL`/`HELPER_URLS`/`CHROME_PROFILE_URL` no log só com host e nome do arquivo
+  (caminho, query e senha fora; também nas exceções do standby), URL do perfil fora do argv do `curl`;
+  `HTTP(S)_PROXY` à mão com o loopback no `NO_PROXY` e conferido na partida (`tests/image/test_manual_proxy.py`).
 - [ ] **Fase 3:** alinhar `requirements.txt` com o que de fato roda (`cryptography`, `psutil`,
   `oscrypto`); revisar `set -e` x falha no download do profile.

@@ -43,6 +43,21 @@ Usuário e senha com caracteres especiais vão codificados na URL: `@` → `%40`
 Localhost (`127.0.0.1`, `::1`) nunca passa pelo relay. Assim continuam funcionando o
 PJeOffice, o servidor mTLS local do `a1_check.py`, o chromedriver e o geckodriver.
 
+### `HTTP_PROXY`/`HTTPS_PROXY` definidos à mão
+
+Use `EGRESS_PROXY_URL`. Ele também configura Chrome, Firefox e Java, e a senha não vai para o browser. Quando o
+container recebe `HTTP_PROXY`, `HTTPS_PROXY` ou `ALL_PROXY` (em qualquer grafia), a partida:
+
+- acrescenta `localhost,127.0.0.1,::1` ao `NO_PROXY`/`no_proxy`. Sem isso o Selenium manda a conexão com o
+  ChromeDriver (`http://localhost:<porta>`) para o proxy, o relay recusa e o primeiro `webdriver` falha com
+  `localhost:35585 is on this PC's own network, which is not lent`;
+- sem `EGRESS_PROXY_URL`, confere o proxy como confere o relay (`EGRESS_CHECK_URL`; `off` só testa a conexão).
+  Proxy fora do alcance do servidor (rede privada sem rota para o relay, senha errada) **para** o container na
+  partida com `EGRESS_REQUIRED=1` (padrão), em vez de falhar no meio do script. Com `0`, só avisa;
+- com `EGRESS_PROXY_URL`, os valores à mão são trocados pelo repassador local (o log diz quais).
+
+O log mostra só os nomes das variáveis e o proxy sem usuário/senha.
+
 ---
 
 ## O que é configurado no container
@@ -245,6 +260,9 @@ docker compose logs rpa-worker-02 | grep -i egress
   - relay fora do ar e senha errada param o container sem executar o comando;
   - `EGRESS_REQUIRED=0` só avisa;
   - esquema inválido é recusado.
+- **proxy à mão** (`tests/image/test_manual_proxy.py`): com `HTTP_PROXY`/`HTTPS_PROXY` e sem `EGRESS_PROXY_URL`,
+  o loopback entra no `NO_PROXY`, o `webdriver.Chrome()` abre e o tráfego externo continua pelo proxy; proxy
+  inacessível para o container na partida.
 
 ---
 
@@ -259,3 +277,5 @@ docker compose logs rpa-worker-02 | grep -i egress
 | site com erro de certificado só com o relay | o relay está inspecionando o TLS (MITM) | desligue a inspeção: o relay precisa ser repasse TCP puro |
 | downloads longos caem | tempo ocioso do relay curto | aumente para ≥ 10 min |
 | `api.ipify.org` bloqueado na rede do cliente | o serviço de IP não está liberado | `EGRESS_CHECK_URL=` uma URL sua que devolva o IP, ou `off` |
+| `WebDriverException: ... localhost:<porta> is on this PC's own network` | `HTTP(S)_PROXY` sem `localhost` no `NO_PROXY` (imagem anterior a esta correção) | atualize a imagem ou passe `NO_PROXY=localhost,127.0.0.1,::1`; prefira `EGRESS_PROXY_URL` |
+| `proxy set by hand (...) does not work from this server` | o servidor não alcança o proxy de `HTTP(S)_PROXY` | teste o passo 1 a partir do servidor; confira host, porta e senha |

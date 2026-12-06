@@ -44,7 +44,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import egress_proxy as ep  # noqa: E402
-from script_downloader import mask_text, mask_url  # noqa: E402
+import script_downloader  # noqa: E402
+
+
+def mask_url(url: str) -> str:
+    """Sistemas do tribunal e URLs de conferência: caminho visível, query e senha mascaradas."""
+    return script_downloader.mask_url(url, keep_path=True)
+
+
+def mask_text(text, *urls: str) -> str:
+    return script_downloader.mask_text(text, *urls, keep_path=True)
+
 
 OK, WARN, FAIL = "✅", "⚠️ ", "❌"
 IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b|\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){2,7}\b", re.I)

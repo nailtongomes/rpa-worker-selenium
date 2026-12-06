@@ -191,3 +191,97 @@ def test_split_host_port():
     assert ep._split_host_port("exemplo.com:8443", 443) == ("exemplo.com", 8443)
     assert ep._split_host_port("[::1]:443", 80) == ("::1", 443)
     assert ep._split_host_port("exemplo.com", 443) == ("exemplo.com", 443)
+
+
+# --- HTTP(S)_PROXY definidos à mão ------------------------------------------------------
+
+RELAY_URL = "https://win11-01:SEGREDO-RELAY@relay.example.com:8080"
+
+
+def test_manual_proxies_ignore_the_local_forwarder():
+    env = {"HTTPS_PROXY": RELAY_URL, "HTTP_PROXY": "http://127.0.0.1:3128", "http_proxy": " ", "ALL_PROXY": ""}
+    assert ep.manual_proxies(env, port=3128) == {"HTTPS_PROXY": RELAY_URL}
+    assert ep.manual_proxies({"HTTP_PROXY": "http://127.0.0.1:3128/"}, port=3128) == {}
+
+
+@pytest.mark.parametrize("env, expected", [
+    # o caso de produção: HTTP(S)_PROXY do relay sem NO_PROXY -> Selenium mandava localhost:<porta> ao relay
+    ({"HTTP_PROXY": RELAY_URL, "HTTPS_PROXY": RELAY_URL},
+     {"NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1"}),
+    # o que já estava fica, nas duas grafias (o Selenium lê no_proxy primeiro)
+    ({"https_proxy": RELAY_URL, "NO_PROXY": ".tjsp.jus.br, 10.0.0.0/8"},
+     {"NO_PROXY": ".tjsp.jus.br,10.0.0.0/8,localhost,127.0.0.1,::1",
+      "no_proxy": ".tjsp.jus.br,10.0.0.0/8,localhost,127.0.0.1,::1"}),
+    ({"ALL_PROXY": RELAY_URL, "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1"}, {}),
+    ({"NO_PROXY": "x"}, {}),  # sem proxy: nada muda
+    ({}, {}),
+])
+def test_loopback_no_proxy(env, expected):
+    assert ep.loopback_no_proxy(env) == expected
+
+
+def _selenium_proxy_for(env: dict, remote: str = "http://localhost:35585"):
+    """Mesma regra do selenium.webdriver.remote.client_config.ClientConfig.get_proxy_url (ProxyType.SYSTEM)."""
+    from urllib import parse
+
+    remote_add = parse.urlparse(remote)
+    no_proxy = env.get("no_proxy", env.get("NO_PROXY"))
+    if no_proxy:
+        for entry in map(str.strip, no_proxy.split(",")):
+            n_url = parse.urlparse(entry)
+            if entry == "*" or (n_url.netloc and remote_add.netloc == n_url.netloc) or n_url.path in remote_add.netloc:
+                return None
+    return env.get("http_proxy", env.get("HTTP_PROXY"))
+
+
+def test_chromedriver_connection_bypasses_the_proxy_after_the_guard():
+    env = {"HTTP_PROXY": RELAY_URL, "HTTPS_PROXY": RELAY_URL}
+    assert _selenium_proxy_for(env) == RELAY_URL  # o erro "localhost:35585 is on this PC's own network"
+    env.update(ep.loopback_no_proxy(env))
+    assert _selenium_proxy_for(env) is None
+    assert _selenium_proxy_for(env, "http://127.0.0.1:9515") is None
+
+
+def _manual_env(monkeypatch, **values):
+    for name in (*ep.PROXY_VARS, "EGRESS_PROXY_URL", "EGRESS_PROXY_URL_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize("protocol", ["http", "socks5"])
+def test_check_manual_ok(protocol, monkeypatch):
+    with tk.TestRelay(protocol, "rpa", "s3nh@", fake_ip=FAKE_IP) as relay:
+        url = f"{protocol}://rpa:s3nh%40@127.0.0.1:{relay.port}"
+        _manual_env(monkeypatch, HTTP_PROXY=url, HTTPS_PROXY=url)
+        assert ep.check_manual("https://check.egress-test.invalid/ip") == f"{protocol}://***@127.0.0.1:{relay.port}"
+        assert relay.hosts() == ["check.egress-test.invalid"]
+        assert ep.check_manual("off") == f"{protocol}://***@127.0.0.1:{relay.port}"
+
+
+def test_check_manual_reports_failures_without_the_password(monkeypatch):
+    with tk.TestRelay("http", "rpa", "certa", fake_ip=FAKE_IP) as relay:
+        _manual_env(monkeypatch, HTTPS_PROXY=f"http://rpa:SEGREDO-ERRADA@127.0.0.1:{relay.port}")
+        with pytest.raises(ep.EgressError, match=r"HTTPS_PROXY .*usuário ou senha incorretos") as err:
+            ep.check_manual("https://check.egress-test.invalid/ip")
+        assert "SEGREDO" not in str(err.value)
+    # relay fora do alcance do servidor (rede privada): para na partida, não no webdriver
+    _manual_env(monkeypatch, HTTP_PROXY="http://rpa:SEGREDO@127.0.0.1:9")
+    with pytest.raises(ep.EgressError, match="HTTP_PROXY .*inacessível") as err:
+        ep.check_manual("off")
+    assert "SEGREDO" not in str(err.value)
+    _manual_env(monkeypatch, HTTP_PROXY="ftp://relay:21")
+    with pytest.raises(ep.EgressError, match="HTTP_PROXY: esquema 'ftp' não suportado"):
+        ep.check_manual("off")
+    _manual_env(monkeypatch)
+    assert ep.check_manual("off") == "nenhum"
+
+
+def test_manual_env_cli(monkeypatch, capsys):
+    _manual_env(monkeypatch, HTTPS_PROXY=RELAY_URL, http_proxy=RELAY_URL)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    assert ep.main(["manual-env", "--port", "3128"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "HTTPS_PROXY http_proxy"  # só nomes, nunca valores
+    assert lines[1:] == ["export NO_PROXY=localhost,127.0.0.1,::1", "export no_proxy=localhost,127.0.0.1,::1"]

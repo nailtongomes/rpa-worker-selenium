@@ -34,7 +34,7 @@ import pathlib
 import uuid
 from datetime import datetime
 from flask import Flask, request, jsonify
-from script_downloader import download_file, get_filename_from_url, mask_url
+from script_downloader import download_file, get_filename_from_url, mask_text, mask_url
 import worker_env
 import worker_events
 
@@ -288,9 +288,10 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
         end_server(0)
         
     except Exception as e:
-        print(f"{log_timestamp()} ❌ Error executing script: {e}")
+        # The exception (and its traceback) may repeat the whole URL: masked like every other log line
+        print(f"{log_timestamp()} ❌ Error executing script: {mask_text(e, script_url)}")
         import traceback
-        traceback.print_exc()
+        print(mask_text(traceback.format_exc(), script_url), file=sys.stderr)
         
         # Still trigger restart even on error to clear memory
         print(f"{log_timestamp()} 🔄 Triggering container restart after error...")
@@ -406,9 +407,9 @@ def receive_task():
     except Exception as e:
         with task_lock:
             task_executing = False
-        print(f"{log_timestamp()} ❌ Error processing task: {e}")
+        print(f"{log_timestamp()} ❌ Error processing task: {mask_text(e)}")
         import traceback
-        traceback.print_exc()
+        print(mask_text(traceback.format_exc()), file=sys.stderr)
         return jsonify({"error": f"Internal server error: {str(e)}"}), 500
 
 

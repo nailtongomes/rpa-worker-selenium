@@ -304,6 +304,14 @@ clear_stale_locks() {
     return 0
 }
 
+# `url = "..."` line for `curl --config -`: the URL goes through stdin, not argv
+curl_config_url() {
+    local url="$1"
+    url="${url//\\/\\\\}"
+    url="${url//\"/\\\"}"
+    printf 'url = "%s"\n' "$url"
+}
+
 # Download Chrome profile at runtime if not done at build time
 download_chrome_profile() {
     if [ -z "$CHROME_PROFILE_URL" ]; then
@@ -335,9 +343,10 @@ download_chrome_profile() {
         return 0
     fi
 
-    echo "$(log_timestamp) ⬇️  Downloading Chrome profile ZIP to $DEST ..."
-    
-    if curl -fsSL "$CHROME_PROFILE_URL" -o "$DEST"; then
+    echo "$(log_timestamp) ⬇️  Downloading Chrome profile ZIP from $(mask_url "$CHROME_PROFILE_URL") to $DEST ..."
+
+    # URL through curl's stdin config, never in argv (ps, /proc/<pid>/cmdline)
+    if curl_config_url "$CHROME_PROFILE_URL" | curl -fsSL --config - -o "$DEST"; then
         if unzip -tq "$DEST" >/dev/null 2>&1; then
             echo "$(log_timestamp) ✅ Chrome profile ZIP downloaded successfully"
             echo "$(log_timestamp) 📦 CHROME_PROFILE_ZIP_PATH=$CHROME_PROFILE_ZIP_PATH"
@@ -365,12 +374,48 @@ egress_fail() {
     echo "$(log_timestamp) ⚠️  EGRESS_REQUIRED=0: continuing; outbound traffic fails until the relay works"
 }
 
+# HTTP(S)_PROXY/ALL_PROXY set by hand: localhost never goes to the proxy. Selenium talks to the
+# ChromeDriver at http://localhost:<port> and follows http_proxy unless no_proxy has localhost; a relay
+# refuses it ("localhost:35585 is on this PC's own network") and the webdriver never opens.
+# Sets MANUAL_PROXY_VARS (names only, never the values).
+guard_manual_proxy() {
+    local lines
+    MANUAL_PROXY_VARS=""
+    lines="$(python /app/egress_proxy.py manual-env --port "${EGRESS_LOCAL_PORT}" 2>/dev/null)" || return 0
+    MANUAL_PROXY_VARS="$(printf '%s\n' "$lines" | head -n 1)"
+    [ -n "${MANUAL_PROXY_VARS}" ] || return 0
+    # Only `export NO_PROXY=...`/`no_proxy=...` lines, quoted by shlex
+    eval "$(printf '%s\n' "$lines" | tail -n +2 | grep -E '^export (NO_PROXY|no_proxy)=' || true)"
+    echo "$(log_timestamp) 🧭 Proxy set by hand (${MANUAL_PROXY_VARS}): localhost/127.0.0.1/::1 always bypass it (NO_PROXY)"
+}
+
+# Without EGRESS_PROXY_URL but with HTTP(S)_PROXY set by hand: does that proxy answer from this server?
+# Same check as the relay (EGRESS_CHECK_URL; "off" only reaches the proxy), stopping with EGRESS_REQUIRED=1
+check_manual_proxy() {
+    local result
+    echo "$(log_timestamp) 🔎 Checking the proxy set by hand (${MANUAL_PROXY_VARS})..."
+    if result="$(python /app/egress_proxy.py check-manual 2>&1)"; then
+        echo "$(log_timestamp) ✅ Proxy set by hand answers (${result})"
+        echo "$(log_timestamp) 💡 Prefer EGRESS_PROXY_URL: the image then also routes Chrome, Firefox and Java and keeps the password out of the browser"
+    else
+        egress_fail "proxy set by hand (${MANUAL_PROXY_VARS}) does not work from this server: ${result#egress: }"
+    fi
+}
+
 # Route all outbound traffic through the egress relay (optional)
 setup_egress_proxy() {
+    guard_manual_proxy
     if [ -z "${EGRESS_PROXY_URL:-}" ] && [ -z "${EGRESS_PROXY_URL_FILE:-}" ]; then
         python /app/egress_proxy.py unconfigure >/dev/null 2>&1 || true
+        if [ -n "${MANUAL_PROXY_VARS}" ]; then
+            check_manual_proxy
+            return 0
+        fi
         echo "$(log_timestamp) ℹ️  EGRESS_PROXY_URL not set, using the server's internet connection"
         return 0
+    fi
+    if [ -n "${MANUAL_PROXY_VARS}" ]; then
+        echo "$(log_timestamp) ℹ️  ${MANUAL_PROXY_VARS} replaced by the EGRESS_PROXY_URL forwarder (127.0.0.1:${EGRESS_LOCAL_PORT})"
     fi
 
     local env_lines result
