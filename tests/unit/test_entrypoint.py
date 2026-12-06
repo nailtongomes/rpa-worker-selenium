@@ -175,7 +175,7 @@ def test_urls_are_masked_in_logs(entrypoint_text):
     for line in entrypoint_text.splitlines():
         if line.strip().startswith("echo"):
             unmasked = re.sub(r'\$\(mask_url "[^"]*"\)', "", line)
-            assert not re.search(r'\$\{?(SCRIPT_URL|url|HELPER_URLS)\b', unmasked), line
+            assert not re.search(r'\$\{?(SCRIPT_URL|url|HELPER_URLS|CHROME_PROFILE_URL)\b', unmasked), line
     assert "mask_url" in _function_body(entrypoint_text, "download_script_with_retry")
     assert "mask_url" in _function_body(entrypoint_text, "download_and_execute")
 
@@ -975,3 +975,76 @@ def test_without_enforce_or_deadline_the_script_runs_as_always(tmp_path, enforce
                                 "WORKER_RESULT_FILE": str(tmp_path / "r.json")})
     assert result.returncode == 3 and "after 3" in result.stdout, result
     assert ("needs WORKER_DEADLINE_SECS" in result.stdout) == (enforce == "1" and not secs)
+
+
+# --- URLs fora do log e proxy definido à mão -------------------------------------------------
+
+def test_profile_url_is_masked_and_never_in_curl_argv(entrypoint_text):
+    body = _function_body(entrypoint_text, "download_chrome_profile")
+    assert '$(mask_url "$CHROME_PROFILE_URL")' in body
+    assert 'curl_config_url "$CHROME_PROFILE_URL" | curl -fsSL --config -' in body
+    assert not re.search(r'curl [^|\n]*"\$CHROME_PROFILE_URL"', body)
+    for line in body.splitlines():
+        if line.strip().startswith("echo"):
+            assert "$CHROME_PROFILE_URL" not in re.sub(r'\$\(mask_url "[^"]*"\)', "", line), line
+
+
+@pytest.mark.skipif(shutil.which("curl") is None, reason="curl não instalado")
+def test_curl_config_url_round_trip(tmp_path):
+    """A URL vai pelo stdin do curl (nunca no argv); aspas e barra invertida escapadas."""
+    source = tmp_path / "perfil.zip"
+    source.write_bytes(b"PK-conteudo")
+    out = tmp_path / "out.zip"
+    result = _run_function(tmp_path, ["curl_config_url"],
+                           f'curl_config_url "$U" | curl -fsS --config - -o "{out}"; curl_config_url \'a"b\\c\'',
+                           env={"U": f"file://{source}"})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == 'url = "a\\"b\\\\c"\n'
+    assert out.read_bytes() == b"PK-conteudo"
+
+
+def _python_shim(app_dir) -> str:
+    """`python /app/x.py` do entrypoint roda o arquivo do repositório."""
+    return (f'python() {{ if [ "${{1#/app/}}" != "$1" ]; then local f="{app_dir}/${{1#/app/}}"; shift; '
+            f'command python3 "$f" "$@"; else command python3 "$@"; fi; }}\n')
+
+
+def test_setup_egress_proxy_guards_manual_proxy_first(entrypoint_text):
+    body = _function_body(entrypoint_text, "setup_egress_proxy")
+    assert body.index("guard_manual_proxy") < body.index("EGRESS_PROXY_URL:-")
+    assert body.index("check_manual_proxy") < body.index("EGRESS_PROXY_URL not set, using the server")
+    assert "egress_fail" in _function_body(entrypoint_text, "check_manual_proxy")
+
+
+@pytest.mark.parametrize("env, no_proxy, logged", [
+    ({"HTTP_PROXY": "https://pc:SEGREDO@relay.example.com:8080",
+      "HTTPS_PROXY": "https://pc:SEGREDO@relay.example.com:8080"},
+     "localhost,127.0.0.1,::1", "HTTP_PROXY HTTPS_PROXY"),
+    ({"https_proxy": "http://p:3128", "NO_PROXY": ".jus.br"}, ".jus.br,localhost,127.0.0.1,::1", "https_proxy"),
+    ({"HTTP_PROXY": "http://127.0.0.1:3128"}, "", ""),  # o repassador local não conta
+    ({}, "", ""),
+])
+def test_guard_manual_proxy(tmp_path, app_dir, env, no_proxy, logged):
+    result = _run_function(tmp_path, ["guard_manual_proxy"],
+                           'guard_manual_proxy; echo "NP=${NO_PROXY:-}|np=${no_proxy:-}|M=${MANUAL_PROXY_VARS}"',
+                           env={"EGRESS_LOCAL_PORT": "3128", **env}, prelude=_python_shim(app_dir))
+    assert result.returncode == 0, result.stderr
+    assert f"NP={no_proxy}|np={no_proxy}|M={logged}" in result.stdout
+    assert "SEGREDO" not in result.stdout + result.stderr
+    assert ("bypass it (NO_PROXY)" in result.stdout) == bool(logged)
+
+
+@pytest.mark.parametrize("required, rc, ran", [("1", 1, False), ("0", 0, True)])
+def test_unreachable_manual_proxy_stops_the_container(tmp_path, app_dir, required, rc, ran):
+    """Relay fora do alcance do servidor: para na partida (EGRESS_REQUIRED=1), não no webdriver."""
+    result = _run_function(
+        tmp_path, ["guard_manual_proxy", "check_manual_proxy", "egress_fail", "setup_egress_proxy"],
+        "setup_egress_proxy; echo RAN",
+        env={"EGRESS_LOCAL_PORT": "3128", "EGRESS_REQUIRED": required, "EGRESS_CHECK_URL": "off",
+             "HTTPS_PROXY": "http://pc:SEGREDO@127.0.0.1:9"},
+        prelude=_python_shim(app_dir).replace("command python3 \"$f\" \"$@\"",
+                                              'case "$1" in unconfigure) return 0;; esac; command python3 "$f" "$@"'))
+    assert result.returncode == rc, result.stdout + result.stderr
+    assert ("RAN" in result.stdout.splitlines()) == ran
+    assert "does not work from this server" in result.stdout and "inacessível" in result.stdout
+    assert "SEGREDO" not in result.stdout + result.stderr

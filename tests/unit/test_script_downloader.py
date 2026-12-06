@@ -1,6 +1,8 @@
 """Testes do image/app/script_downloader.py (download de SCRIPT_URL e HELPER_URLS)."""
 
 import hashlib
+import subprocess
+import sys
 import http.server
 import threading
 
@@ -94,28 +96,85 @@ def test_download_helper_scripts(http_server, tmp_path, no_proxy):
 @pytest.mark.parametrize(
     "url, expected",
     [
-        ("https://example.com/a/job.py", "https://example.com/a/job.py"),
-        ("https://raw.githubusercontent.com/o/r/main/job.py?token=GHSAT0AAA",
-         "https://raw.githubusercontent.com/o/r/main/job.py?token=***"),
+        # o caminho some (costuma levar segredo); fica só o nome do arquivo baixado
+        ("https://example.com/a/job.py", "https://example.com/…/job.py"),
+        ("https://example.com/job.py", "https://example.com/job.py"),
+        ("https://raw.githubusercontent.com/cliente-x/repo-privado/main/job.py?token=GHSAT0AAA",
+         "https://raw.githubusercontent.com/…/job.py?***"),
         ("https://ghp_abc123@raw.githubusercontent.com/o/r/main/job.py",
-         "https://***@raw.githubusercontent.com/o/r/main/job.py"),
-        ("https://user:s3nh4@host:8443/x.py?a=1&b=2", "https://***@host:8443/x.py?a=***&b=***"),
+         "https://***@raw.githubusercontent.com/…/job.py"),
+        ("https://user:s3nh4@host:8443/x.py?a=1&b=2", "https://***@host:8443/x.py?***"),
+        ("https://gist.githubusercontent.com/u/0123456789abcdef/raw/f00d/helper_x.py",
+         "https://gist.githubusercontent.com/…/helper_x.py"),
         ("https://bucket.s3.amazonaws.com/job.py?X-Amz-Signature=deadbeef&X-Amz-Credential=AKIA",
-         "https://bucket.s3.amazonaws.com/job.py?X-Amz-Signature=***&X-Amz-Credential=***"),
-        ("https://acct.blob.core.windows.net/c/job.py?sv=2022&sig=abc%2Bdef", "https://acct.blob.core.windows.net/c/job.py?sv=***&sig=***"),
+         "https://bucket.s3.amazonaws.com/job.py?***"),
+        ("https://acct.blob.core.windows.net/c/job.py?sv=2022&sig=abc%2Bdef",
+         "https://acct.blob.core.windows.net/…/job.py?***"),
+        # último segmento sem extensão é o próprio segredo (webhook, id): some também
+        ("https://n8n.example.com/webhook/9f1c2d3e-aaaa-bbbb-cccc-1234567890ab", "https://n8n.example.com/…"),
+        ("https://gist.githubusercontent.com/u/0123456789abcdef/raw/", "https://gist.githubusercontent.com/…"),
+        ("https://example.com/perfis/ProfileChrome.zip", "https://example.com/…/ProfileChrome.zip"),
         ("https://example.com/job.py?onlyflag", "https://example.com/job.py?***"),
         ("https://example.com/job.py#frag-token", "https://example.com/job.py#***"),
+        ("https://example.com", "https://example.com"),
+        ("https://example.com/", "https://example.com/"),
         ("", ""),
     ],
 )
 def test_mask_url(url, expected):
     assert sd.mask_url(url) == expected
+    assert sd.mask_url(expected) == expected  # mascarar de novo não muda nada
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("https://example.com/a/job.py", "https://example.com/a/job.py"),
+        ("https://raw.githubusercontent.com/o/r/main/job.py?token=GHSAT0AAA",
+         "https://raw.githubusercontent.com/o/r/main/job.py?token=***"),
+        ("https://user:s3nh4@host:8443/x.py?a=1&b=2", "https://***@host:8443/x.py?a=***&b=***"),
+        ("https://example.com/job.py?onlyflag", "https://example.com/job.py?***"),
+        ("https://example.com/job.py#frag-token", "https://example.com/job.py#***"),
+    ],
+)
+def test_mask_url_keep_path(url, expected):
+    """Preflight e relay: o caminho do sistema continua visível (como antes)."""
+    assert sd.mask_url(url, keep_path=True) == expected
+
+
+def test_mask_text_hides_the_path_in_error_messages():
+    url = "https://raw.githubusercontent.com/SEGREDO-ORG/SEGREDO-REPO/main/job.py?token=SEGREDO-T"
+    text = (f"404 Client Error: Not Found for url: {url}\n"
+            "HTTPSConnectionPool(host='raw.githubusercontent.com', port=443): Max retries exceeded with url: "
+            "/SEGREDO-ORG/SEGREDO-REPO/main/job.py?token=SEGREDO-T\n"
+            "também sem query: /SEGREDO-ORG/SEGREDO-REPO/main/job.py")
+    masked = sd.mask_text(text, url)
+    assert "SEGREDO" not in masked
+    assert "job.py" in masked and "raw.githubusercontent.com" in masked
+
+
+def test_mask_cli_reads_stdin():
+    """O entrypoint passa a URL pelo stdin (nunca no argv)."""
+    out = subprocess.run([sys.executable, str(sd.__file__), "--mask"], capture_output=True, text=True,
+                         input="https://u:SEGREDO@h.example.com/SEGREDO-DIR/job.py?t=SEGREDO\n", timeout=30)
+    assert out.stdout.strip() == "https://***@h.example.com/…/job.py?***"
+
+
+def test_main_never_prints_the_url_path(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("SCRIPT_URL", "http://127.0.0.1:9/SEGREDO-PATH-1/job.py?token=SEGREDO-Q")
+    monkeypatch.setenv("HELPER_URLS", "http://127.0.0.1:9/SEGREDO-PATH-2/helper_a.py, http://127.0.0.1:9/SEGREDO-3")
+    monkeypatch.setenv("SCRIPTS_DIR", str(tmp_path))
+    monkeypatch.delenv("SCRIPT_SHA256", raising=False)
+    assert sd.main([]) == 1  # porta 9: nada responde
+    out = capsys.readouterr().out
+    assert "SEGREDO" not in out
+    assert "job.py" in out and "helper_a.py" in out
 
 
 def test_mask_text_masks_urls_inside_error_messages():
     url = "https://example.com/job.py?token=SEGREDO"
     msg = f"404 Client Error: Not Found for url: {url}"
-    assert sd.mask_text(msg, url) == "404 Client Error: Not Found for url: https://example.com/job.py?token=***"
+    assert sd.mask_text(msg, url) == "404 Client Error: Not Found for url: https://example.com/job.py?***"
     assert "SEGREDO" not in sd.mask_text(f"falhou ({url})")
 
 
@@ -124,7 +183,7 @@ def test_mask_cli_reads_url_from_stdin(monkeypatch, capsys):
 
     monkeypatch.setattr("sys.stdin", io.StringIO("https://u:p@h/x.py?t=SEGREDO\n"))
     assert sd.main(["--mask"]) == 0
-    assert capsys.readouterr().out.strip() == "https://***@h/x.py?t=***"
+    assert capsys.readouterr().out.strip() == "https://***@h/x.py?***"
 
 
 def test_downloader_never_logs_tokens(tmp_path, monkeypatch, capsys):
@@ -157,7 +216,7 @@ def test_downloader_never_logs_tokens(tmp_path, monkeypatch, capsys):
         server.shutdown()
     out = capsys.readouterr().out
     assert "SEGREDO" not in out, out
-    assert "token=***" in out and "404" in out
+    assert "ok.py?***" in out and "404" in out
 
 
 def test_mask_text_masks_query_repeated_without_host():

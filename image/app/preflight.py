@@ -70,7 +70,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import image_info  # noqa: E402
 import resource_usage  # noqa: E402
-from script_downloader import mask_text, mask_url  # noqa: E402
+import script_downloader  # noqa: E402
+
+
+def mask_url(url: str) -> str:
+    """Sistemas do tribunal e URLs de conferência: caminho visível, query e senha mascaradas."""
+    return script_downloader.mask_url(url, keep_path=True)
+
+
+def mask_text(text, *urls: str) -> str:
+    return script_downloader.mask_text(text, *urls, keep_path=True)
+
 
 APP = Path(__file__).resolve().parent
 PAGE_TITLE = "PREFLIGHT-OK"

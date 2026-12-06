@@ -50,13 +50,27 @@ def _from_content_disposition(headers: dict | None) -> str | None:
         return None
     return _sanitize(unquote(m.group(1)))
 
-def mask_url(url: str) -> str:
-    """URL segura para log: esconde usuário/senha e o valor de todo parâmetro da query.
+_FILE_NAME = re.compile(r"[^/]{1,120}\.[A-Za-z0-9]{1,8}")
 
-    ``https://user:tok@host/a.py?token=abc&ref=main`` →
-    ``https://***@host/a.py?token=***&ref=***``. O caminho continua visível (é o que
-    ajuda a depurar); tokens em query (GitHub raw, S3/GCS pré-assinadas, SAS do Azure)
-    e em userinfo nunca vão para o log.
+
+def _visible_name(path: str) -> str:
+    """Último segmento do caminho, se for um nome de arquivo (``job.py``, ``perfil.zip``).
+
+    Segmentos sem extensão (``/webhook/<uuid>``, ``/raw``) costumam ser o próprio segredo: somem.
+    """
+    last = path.rstrip("/").rsplit("/", 1)[-1] if path.strip("/") else ""
+    return last if _FILE_NAME.fullmatch(unquote(last)) else ""
+
+
+def mask_url(url: str, keep_path: bool = False) -> str:
+    """URL segura para log: esquema, host e o nome do arquivo baixado.
+
+    ``https://user:tok@host/o/repo/main/job.py?token=abc`` → ``https://***@host/…/job.py?***``.
+    O caminho costuma levar segredo (Gist secreto, repositório privado, webhook, link
+    pré-assinado), então só o nome do arquivo fica visível; query e fragmento viram ``***``.
+
+    ``keep_path=True`` (preflight, relay): mantém o caminho e mascara só usuário/senha e o
+    valor de cada parâmetro da query, como antes.
     """
     if not url:
         return url
@@ -67,34 +81,53 @@ def mask_url(url: str) -> str:
     netloc = parts.netloc
     if "@" in netloc:
         netloc = f"{MASK}@{netloc.rsplit('@', 1)[1]}"
-    query = "&".join(
-        f"{pair.split('=', 1)[0]}={MASK}" if "=" in pair else MASK
-        for pair in parts.query.split("&") if pair
-    )
     fragment = MASK if parts.fragment else ""
-    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+    if keep_path:
+        query = "&".join(
+            f"{pair.split('=', 1)[0]}={MASK}" if "=" in pair else MASK
+            for pair in parts.query.split("&") if pair
+        )
+        return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+    name = _visible_name(parts.path)
+    segments = [s for s in parts.path.split("/") if s]
+    if not segments:
+        path = parts.path
+    elif name and len(segments) == 1:
+        path = f"/{name}"
+    elif name:
+        path = f"/…/{name}"
+    else:
+        path = "/…"
+    query = MASK if parts.query else ""
+    return urlunsplit((parts.scheme, netloc, path, query, fragment))
 
 
-def mask_text(text: str, *urls: str) -> str:
+def mask_text(text: str, *urls: str, keep_path: bool = False) -> str:
     """Troca cada URL de ``urls`` (e qualquer outra http(s) no texto) pela versão mascarada.
 
-    Mensagens de erro do ``requests`` repetem a URL inteira ("... for url: ...").
+    Mensagens de erro do ``requests`` repetem a URL inteira ("... for url: ..."), e o urllib3
+    repete só o caminho + query ("Max retries exceeded with url: /x.py?k=...").
     """
     text = str(text)
     for url in urls:
         if not url:
             continue
-        text = text.replace(url, mask_url(url))
-        # urllib3 repete só o caminho + query ("Max retries exceeded with url: /x.py?k=...")
+        masked = mask_url(url, keep_path)
+        text = text.replace(url, masked)
         try:
             parts = urlsplit(url)
+            shown = urlsplit(masked)
         except ValueError:
             continue
+        if not keep_path and parts.path not in ("", "/"):
+            if parts.query:
+                text = text.replace(f"{parts.path}?{parts.query}", f"{shown.path}?{shown.query}")
+            text = text.replace(parts.path, shown.path)
         if parts.query:
-            text = text.replace(parts.query, urlsplit(mask_url(url)).query)
+            text = text.replace(parts.query, shown.query)
         if "@" in parts.netloc:
             text = text.replace(parts.netloc.rsplit("@", 1)[0], MASK)
-    return re.sub(r"https?://[^\s'\"<>]+", lambda m: mask_url(m.group(0)), text)
+    return re.sub(r"https?://[^\s'\"<>]+", lambda m: mask_url(m.group(0), keep_path), text)
 
 
 def download_file(url, destination_path):

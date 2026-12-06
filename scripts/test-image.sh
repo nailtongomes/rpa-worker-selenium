@@ -228,6 +228,42 @@ scenario_egress_failures() {
     return "$ok"
 }
 
+scenario_manual_proxy() {
+    # HTTP(S)_PROXY definidos à mão, sem EGRESS_PROXY_URL (relay compartilhado): o loopback vai para o
+    # NO_PROXY (o Selenium fala com o ChromeDriver em localhost:<porta>; o relay recusaria), o tráfego
+    # externo continua pelo proxy, e proxy fora do alcance do servidor para o container na partida
+    local log="$RESULTS/logs/manual-proxy.log" rc ok=0
+    local proxy="http://rpa:S3nh%40-relay@127.0.0.1:3129"
+    : > "$log"
+
+    echo "--- proxy à mão funcionando: webdriver abre, externo sai pelo proxy" >> "$log"
+    run_in_image -e HTTP_PROXY="$proxy" -e HTTPS_PROXY="$proxy" -e MANUAL_PROXY_TEST=1 \
+        -e EGRESS_CHECK_URL=http://check.egress-test.invalid/ip -e EGRESS_EXPECTED_IP="$RELAY_FAKE_IP" \
+        --entrypoint bash "$IMAGE" -c "$(with_relay http 3129)" _ \
+        $PYTEST --junitxml=/results/junit-manual-proxy.xml /repo/tests/image/test_manual_proxy.py >> "$log" 2>&1
+    rc=$?
+    [ "$rc" -eq 0 ] || { echo "proxy à mão: os testes falharam (exit $rc)"; ok=1; }
+    grep -q "Proxy set by hand (HTTP_PROXY HTTPS_PROXY)" "$log" || { echo "a partida não avisou do proxy à mão"; ok=1; }
+
+    echo "--- proxy à mão fora do alcance (EGRESS_REQUIRED padrão)" >> "$log"
+    run_in_image -e HTTPS_PROXY='http://pc:SEGREDO-MANUAL@127.0.0.1:9' -e EGRESS_CHECK_URL=off \
+        "$IMAGE" echo SHOULD-NOT-RUN >> "$log" 2>&1
+    rc=$?
+    { [ "$rc" -ne 0 ] && ! grep -q "^SHOULD-NOT-RUN" "$log"; } || { echo "proxy à mão inacessível não parou o container"; ok=1; }
+    grep -q "does not work from this server" "$log" || { echo "falta a mensagem do proxy à mão inacessível"; ok=1; }
+
+    echo "--- proxy à mão fora do alcance com EGRESS_REQUIRED=0" >> "$log"
+    run_in_image -e HTTPS_PROXY='http://pc:SEGREDO-MANUAL@127.0.0.1:9' -e EGRESS_CHECK_URL=off -e EGRESS_REQUIRED=0 \
+        "$IMAGE" bash -c 'echo "RAN-WITH-WARNING no_proxy=$no_proxy"' >> "$log" 2>&1 \
+        || { echo "EGRESS_REQUIRED=0 não deveria parar"; ok=1; }
+    grep -q "^RAN-WITH-WARNING no_proxy=localhost,127.0.0.1,::1" "$log" \
+        || { echo "EGRESS_REQUIRED=0: comando não executou ou no_proxy sem o loopback"; ok=1; }
+
+    if grep -q "SEGREDO-MANUAL\|S3nh" "$log"; then echo "a senha do proxy apareceu no log"; ok=1; fi
+    grep -E "Proxy set by hand|proxy set by hand|passed|failed|RAN-WITH|SHOULD-NOT" "$log" | head -12
+    return "$ok"
+}
+
 scenario_smoke_test() {
     # /app/smoke_test.py é o script padrão da imagem: precisa falhar se o browser falhar
     run_in_image \
@@ -239,12 +275,13 @@ scenario_smoke_test() {
 
 scenario_worker_loop() {
     # WORKER_LOOP=1: baixa SCRIPT_URL + HELPER_URLS e executa ao menos 2 iterações.
-    # As URLs levam usuário/senha e tokens na query: nenhum deles pode aparecer no log.
+    # As URLs levam usuário/senha, tokens na query e segredo no caminho: nada disso pode aparecer no log.
     local name="rpa-test-loop-$$" log="$RESULTS/logs/worker-loop.log" ok=1
-    local script_url="http://rpa:SEGREDO-USER-1@127.0.0.1:${FIXTURE_PORT}/job_ok.py?token=SEGREDO-QUERY-2&ref=main"
+    # ".." no caminho: o servidor de fixtures volta para a raiz, e o segmento secreto não pode ir para o log
+    local script_url="http://rpa:SEGREDO-USER-1@127.0.0.1:${FIXTURE_PORT}/SEGREDO-PATH-4/../job_ok.py?token=SEGREDO-QUERY-2&ref=main"
     docker rm -f "$name" >/dev/null 2>&1
     docker run -d --name "$name" --shm-size=2g -v "$REPO:/repo:ro" "${EXTRA_ARGS[@]}" \
-        -e SCRIPT_URL="$script_url" -e HELPER_URLS="$FIXTURE_URL/helper_mod.py?sig=SEGREDO-HELPER-3" \
+        -e SCRIPT_URL="$script_url" -e HELPER_URLS="$FIXTURE_URL/SEGREDO-PATH-5/../helper_mod.py?sig=SEGREDO-HELPER-3" \
         -e WORKER_ID=loop-test -e WORKER_LOOP=1 -e WORKER_RESTART_DELAY=2 -e WORKER_TIMEOUT=60 \
         --entrypoint bash "$IMAGE" -c "$WITH_FIXTURES" _ >/dev/null || return 1
     for _ in $(seq 1 60); do
@@ -963,6 +1000,7 @@ SCENARIOS=(
     "receita shutup-and-run (teste-a1.json com 1 CPU, 2 GB e certificado repassado):scenario_recipe_shutup_and_run"
     "relay de saída (EGRESS_PROXY_URL - todo o tráfego, DNS, WebRTC, A1):scenario_egress_relay"
     "relay de saída - proxy HTTP e falhas (relay fora do ar, senha errada):scenario_egress_failures"
+    "proxy à mão (HTTP(S)_PROXY sem EGRESS_PROXY_URL) - webdriver abre, proxy inacessível para na partida:scenario_manual_proxy"
     "smoke_test.py (falha se o browser falhar):scenario_smoke_test"
     "worker em loop (SCRIPT_URL + HELPER_URLS, tokens fora do log):scenario_worker_loop"
     "worker em loop com relay - pula iteração com o relay fora do ar:scenario_egress_loop"

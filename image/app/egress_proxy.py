@@ -20,6 +20,8 @@ Uso:
     egress_proxy.py configure [--port 3128]
     egress_proxy.py check [--port 3128] [--url URL]
     egress_proxy.py env [--port 3128]       # linhas `export X=...` para o entrypoint
+    egress_proxy.py manual-env              # HTTP(S)_PROXY à mão: nomes + NO_PROXY com o loopback
+    egress_proxy.py check-manual [--url U]  # HTTP(S)_PROXY à mão: o proxy responde e abre o destino
 
 Variáveis:
     EGRESS_PROXY_URL       socks5://usuario:senha@relay:1080 | http://usuario:senha@relay:3128 | https://...
@@ -121,6 +123,73 @@ def bypass_list() -> list:
     """Loopback + EGRESS_BYPASS (sem duplicatas, ordem preservada)."""
     extra = [b.strip() for b in os.getenv("EGRESS_BYPASS", "").replace(";", ",").split(",") if b.strip()]
     return list(dict.fromkeys(LOOPBACK + extra))
+
+
+# --- HTTP(S)_PROXY definidos à mão --------------------------------------------------
+
+PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+NO_PROXY_VARS = ("NO_PROXY", "no_proxy")
+
+
+def manual_proxies(env=None, port: Optional[int] = None) -> dict:
+    """Variáveis de proxy definidas por quem rodou o container (as do repassador local ficam de fora)."""
+    env = os.environ if env is None else env
+    local = f"http://127.0.0.1:{port or os.getenv('EGRESS_LOCAL_PORT') or DEFAULT_PORT}"
+    found = {}
+    for name in PROXY_VARS:
+        value = (env.get(name) or "").strip()
+        if value and value.rstrip("/") != local:
+            found[name] = value
+    return found
+
+
+def loopback_no_proxy(env=None) -> dict:
+    """``NO_PROXY``/``no_proxy`` com o loopback quando há proxy definido e o loopback falta.
+
+    O Selenium fala com o ChromeDriver em ``http://localhost:<porta>`` e segue ``http_proxy``/
+    ``HTTP_PROXY`` se o localhost não estiver em ``no_proxy``: o relay recusa ("localhost:35585 is on
+    this PC's own network") e o webdriver nem abre. As duas grafias recebem a mesma lista (o Selenium lê
+    a minúscula primeiro). Vazio quando não há nada a mudar.
+    """
+    env = os.environ if env is None else env
+    if not any((env.get(name) or "").strip() for name in PROXY_VARS):
+        return {}
+    entries = [e.strip() for name in NO_PROXY_VARS for e in (env.get(name) or "").split(",") if e.strip()]
+    merged = ",".join(dict.fromkeys(entries + LOOPBACK))
+    return {name: merged for name in NO_PROXY_VARS if (env.get(name) or "") != merged}
+
+
+def check_manual(url: Optional[str] = None) -> str:
+    """Confere os proxies definidos à mão (sem ``EGRESS_PROXY_URL``): o proxy responde e abre o destino.
+
+    Mesma negociação do relay (``open_tunnel``): relay fora do alcance do servidor, senha errada ou
+    destino recusado viram mensagem clara na partida, e não no primeiro ``webdriver`` do script.
+    Devolve os proxies conferidos (sem usuário/senha).
+    """
+    proxies = manual_proxies()
+    if not proxies:
+        return "nenhum"
+    url = url or os.getenv("EGRESS_CHECK_URL", DEFAULT_CHECK_URL)
+    target = None if url.lower() in ("off", "0", "none", "") else urlsplit(url)
+    checked = []
+    for value in dict.fromkeys(proxies.values()):
+        names = "/".join(n for n, v in proxies.items() if v == value)
+        try:
+            up = parse_upstream(value)
+        except EgressError as exc:
+            raise EgressError(f"{names}: {str(exc).replace('EGRESS_PROXY_URL: ', '')}") from None
+        try:
+            if target is None:
+                asyncio.run(_probe_relay(up))
+            else:
+                asyncio.run(_probe_tunnel(up, target.hostname or "",
+                                          target.port or (443 if target.scheme == "https" else 80)))
+        except EgressError as exc:
+            raise EgressError(f"{names} ({up.masked}): {exc}") from None
+        except (OSError, ssl.SSLError) as exc:
+            raise EgressError(f"{names} ({up.masked}): {type(exc).__name__}") from None
+        checked.append(up.masked)
+    return ", ".join(checked)
 
 
 # --- Túnel até o destino, passando pelo relay ----------------------------------------
@@ -528,10 +597,10 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_serve = sub.add_parser("serve")
     p_serve.add_argument("--listen", default=f"127.0.0.1:{DEFAULT_PORT}")
-    for name in ("configure", "check", "env", "unconfigure"):
+    for name in ("configure", "check", "env", "unconfigure", "manual-env", "check-manual"):
         p = sub.add_parser(name)
         p.add_argument("--port", type=int, default=int(os.getenv("EGRESS_LOCAL_PORT", DEFAULT_PORT)))
-        if name == "check":
+        if name in ("check", "check-manual"):
             p.add_argument("--url")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if os.getenv("EGRESS_DEBUG") == "1" else logging.INFO,
@@ -555,6 +624,15 @@ def main(argv=None) -> int:
                 print(f"export {key}={shlex.quote(value)}")
         elif args.cmd == "check":
             print(check(args.port, args.url))
+        elif args.cmd == "manual-env":
+            # 1ª linha: nomes dos proxies definidos à mão (sem valores); depois os `export` do loopback
+            import shlex
+
+            print(" ".join(manual_proxies(port=args.port)))
+            for key, value in loopback_no_proxy().items():
+                print(f"export {key}={shlex.quote(value)}")
+        elif args.cmd == "check-manual":
+            print(check_manual(args.url))
     except EgressError as exc:
         print(f"egress: {exc}", file=sys.stderr)
         return 1
