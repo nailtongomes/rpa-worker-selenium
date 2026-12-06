@@ -232,6 +232,8 @@ def summarize_level(n: int, results: list[dict], samples: list[dict], wall: floa
         "falhas": len(failed),
         "oom_kills": ooms,
         "erros_passo": len(errors),
+        # vazão: passos feitos por container (cai quando a CPU não dá conta, mesmo sem falha)
+        "passos_por_container": rnd(sum(len(v) for v in by_profile.values()) / max(n, 1), 1),
         "erros": errors[:10],
         "containers_com_falha": failed[:5],
         "passo_s": {p: {"n": len(v), "p50": rnd(pct(v, 50)), "p95": rnd(pct(v, 95))}
@@ -319,8 +321,9 @@ def markdown(report: dict) -> str:
         f"PJeOffice {'ligado' if report['config']['pjeoffice'] == '1' else 'desligado'}",
         "",
         "| containers | passo p95 (s) por perfil | lentidão p95 | browser abre p95 (s) | CPU máquina média/p95 "
-        "| PSI cpu | memória usada pico | CPU/container média | memória pico/container | falhas | resultado |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| PSI cpu | memória usada pico | CPU/container média | memória pico/container | passos/container | falhas "
+        "| resultado |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for lv in report["niveis"]:
         steps = " · ".join(f"{k.split('-')[0]} {v['p95']}" for k, v in lv["passo_s"].items())
@@ -330,7 +333,7 @@ def markdown(report: dict) -> str:
             f"| {lv['containers']} | {steps} | {lv.get('lentidao_p95_x') or 1.0}x | {lv['browser_abre_s']['p95']} "
             f"| {m['cpu_media_pct']}% / {m['cpu_p95_pct']}% | {m['psi_cpu_media']} | {m['mem_usada_pico_mb']} MB "
             f"| {c['cpu_media_nucleos']} | {c['mem_pico_mb_p50']} / {c['mem_pico_mb_max']} MB "
-            f"| {lv['falhas']} falha(s), {lv['oom_kills']} OOM | {status} |"
+            f"| {lv.get('passos_por_container')} | {lv['falhas']} falha(s), {lv['oom_kills']} OOM | {status} |"
         )
     alvo = r["alvo"]
     lines += [

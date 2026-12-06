@@ -88,8 +88,9 @@ docker compose up -d                      # 4 workers: rpa-worker-01..04
 ./workers.sh start 4
 ```
 
-Guia completo (dimensionamento, atualização, rollback, override por worker):
-[`examples/server/README.md`](examples/server/README.md).
+Guia completo (atualização, rollback, override por worker):
+[`examples/server/README.md`](examples/server/README.md). Quantos workers por máquina e quanto custa
+(teste de carga, VPS x Fargate): [`docs/SIZING.md`](docs/SIZING.md) — ~2,25 workers por vCPU, ~1,3 GB cada.
 
 ### Ver o navegador ao vivo (noVNC)
 
@@ -325,8 +326,8 @@ Para medir um comando avulso: `python /app/resource_usage.py run -- python meu_s
 ### Tokens nas URLs
 
 `SCRIPT_URL`/`HELPER_URLS` podem levar token (GitHub raw, S3/GCS pré-assinada, SAS do Azure,
-`https://usuario:token@...`). O log mostra só o caminho: usuário/senha e o valor de todo
-parâmetro da query viram `***`.
+`https://usuario:token@...`). O log mostra só o esquema, o host e o nome do arquivo
+(`https://***@host/…/job.py?***`): caminho, usuário/senha e query ficam de fora.
 
 ### Variáveis por JSON (`WORKER_ENV_JSON`, `WORKER_ENV_FILE`, `WORKER_ENV_URL`)
 

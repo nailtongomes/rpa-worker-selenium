@@ -1,0 +1,30 @@
+{
+  "cotacao": "2026-12-06",
+  "moeda": "USD",
+  "observacao": "Preços públicos sem impostos, cotados na data acima. Promoção = contrato de 24 meses; renovação = preço depois dele. Atualize este arquivo antes de rodar scripts/sizing-cost.py.",
+  "medicao": {
+    "data": "2026-12-06",
+    "origem": "scripts/load-test.py no GitHub Actions (4 vCPU, 16 GB; x86 Xeon 8573C e ARM Neoverse N2), --cpus 1 --memory 2g, PJeOffice ligado",
+    "containers_por_vcpu": 2.25,
+    "containers_por_vcpu_lento": 3.0,
+    "mem_pico_container_mb": 1265,
+    "reserva_maquina_mb": 1536
+  },
+  "opcoes": [
+    {"nome": "Hostinger KVM 4", "tipo": "vps", "vcpu": 4, "ram_gb": 16, "usd_mes": 12.99, "usd_mes_renovacao": 28.99,
+     "fonte": "https://www.hostinger.com/vps-hosting"},
+    {"nome": "Hostinger KVM 8", "tipo": "vps", "vcpu": 8, "ram_gb": 32, "usd_mes": 25.99, "usd_mes_renovacao": 49.99,
+     "fonte": "https://www.hostinger.com/vps-hosting"},
+    {"nome": "Fargate sa-east-1 x86 (1 vCPU, 2 GB)", "tipo": "fargate", "task_vcpu": 1, "task_gb": 2,
+     "usd_vcpu_h": 0.0696, "usd_gb_h": 0.0076, "fonte": "https://aws.amazon.com/fargate/pricing/"},
+    {"nome": "Fargate sa-east-1 x86 (0,5 vCPU, 2 GB)", "tipo": "fargate", "task_vcpu": 0.5, "task_gb": 2,
+     "usd_vcpu_h": 0.0696, "usd_gb_h": 0.0076, "fonte": "https://aws.amazon.com/fargate/pricing/"},
+    {"nome": "Fargate sa-east-1 ARM (1 vCPU, 2 GB)", "tipo": "fargate", "task_vcpu": 1, "task_gb": 2,
+     "usd_vcpu_h": 0.0557, "usd_gb_h": 0.00612, "fonte": "https://aws.amazon.com/fargate/pricing/"},
+    {"nome": "Fargate us-east-1 x86 (1 vCPU, 2 GB)", "tipo": "fargate", "task_vcpu": 1, "task_gb": 2,
+     "usd_vcpu_h": 0.04048, "usd_gb_h": 0.004445, "fonte": "https://aws.amazon.com/fargate/pricing/"},
+    {"nome": "Fargate Spot sa-east-1 x86 (1 vCPU, 2 GB; ~70% de desconto, estimado)", "tipo": "fargate",
+     "task_vcpu": 1, "task_gb": 2, "usd_vcpu_h": 0.02088, "usd_gb_h": 0.00228, "estimado": true,
+     "fonte": "https://aws.amazon.com/ecs/pricing/"}
+  ]
+}
