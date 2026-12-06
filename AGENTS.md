@@ -70,10 +70,13 @@ Para conferir se uma mudança alterou o contrato, compare snapshots
 | `examples/scripts/` | scripts de exemplo (não vão para a imagem) |
 | `docs/` | guias de uso (inclusive `GOVBR.md`, login gov.br); `docs/baseline/` tem a foto da imagem de produção |
 | `site/` | página do projeto no GitHub Pages (PT em `index.html`, EN em `en/`), HTML/CSS sem JavaScript nem recursos externos; o bloco "versão atual" é preenchido no build |
-| `scripts/` | `test-image.sh` (portão), `run-recipe.py` (roda uma receita do shutup-and-run com o Docker local), `image-snapshot.sh`, `release-notes.sh` (notas do GitHub Release), `update-icp-brasil.py`, `build-site.py` (monta a página: versões do Dockerfile + último release) e `vuln-scan.py`/`vuln-fix.py` (vulnerabilidades pela base OSV e a correção no `requirements.txt`/`SECURITY_REFRESH`) |
+| `tests/load/` | robô sintético (`job_rpa.py` + `page.html`) do teste de carga |
+| `docs/sizing/precos.json` | preços (VPS, Fargate) com data e fonte + capacidade medida; base do `sizing-cost.py` e do [docs/SIZING.md](docs/SIZING.md) |
+| `scripts/` | `load-test.py` (quantos workers por máquina: N containers com o robô sintético, lentidão/falhas/CPU/RAM por nível), `sizing-cost.py` (custo VPS x Fargate com a capacidade medida), `test-image.sh` (portão), `run-recipe.py` (roda uma receita do shutup-and-run com o Docker local), `image-snapshot.sh`, `release-notes.sh` (notas do GitHub Release), `update-icp-brasil.py`, `build-site.py` (monta a página: versões do Dockerfile + último release) e `vuln-scan.py`/`vuln-fix.py` (vulnerabilidades pela base OSV e a correção no `requirements.txt`/`SECURITY_REFRESH`) |
 | `.github/workflows/ci.yml` | CI de PR: unit tests + build igual ao release + `test-image.sh` |
 | `.github/workflows/build-push-ghcr.yml` | release: build → `test-image.sh` → push para o GHCR |
 | `.github/workflows/nightly.yml` | build diário sem cache + `test-image.sh` + relatório de drift |
+| `.github/workflows/load-test.yml` | teste de carga manual (e numa branch que muda o teste), amd64 e arm64, com a imagem publicada; não publica nada |
 | `.github/workflows/security.yml` | vulnerabilidades da `:latest`/`:latest-arm64` todo dia: PR `security/auto-fix` (CI disparado nele, merge humano), issue quando precisa de gente, vermelho com dependência comprometida |
 | `.github/workflows/pages.yml` | publica `site/` no GitHub Pages (push em `site/**` na `main`, depois de cada release e manual) |
 | `.github/dependabot.yml` | PR semanal agrupado atualizando as GitHub Actions |
@@ -398,5 +401,9 @@ noVNC → VNC) devem checar a dependência e pular com aviso, não falhar.
 - [x] **URLs e proxy à mão:** `SCRIPT_URL`/`HELPER_URLS`/`CHROME_PROFILE_URL` no log só com host e nome do arquivo
   (caminho, query e senha fora; também nas exceções do standby), URL do perfil fora do argv do `curl`;
   `HTTP(S)_PROXY` à mão com o loopback no `NO_PROXY` e conferido na partida (`tests/image/test_manual_proxy.py`).
+- [x] **Dimensionamento:** teste de carga (`scripts/load-test.py`, `load-test.yml`, robô sintético no perfil dos
+  `RESOURCE_SUMMARY` de produção), ~2,25 workers por vCPU e ~1,3 GB cada, custo VPS x Fargate com preços datados
+  (`scripts/sizing-cost.py`, `docs/sizing/precos.json`) em [docs/SIZING.md](docs/SIZING.md). Ao refazer, atualize
+  a medição e os preços juntos (`cotacao`/`medicao.data`).
 - [ ] **Fase 3:** alinhar `requirements.txt` com o que de fato roda (`cryptography`, `psutil`,
   `oscrypto`); revisar `set -e` x falha no download do profile.

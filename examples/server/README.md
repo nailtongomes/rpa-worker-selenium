@@ -31,8 +31,10 @@ nano .env          # SCRIPT_URL e segredos (N3_TOKEN, SENHA_TOKEN_A1, ...)
 chmod 600 .env
 ```
 
-**Dimensionamento:** cada worker usa até 2 GB de RAM e 1 vCPU (`WORKER_MEM_LIMIT`, `WORKER_CPUS`)
-e 2 GB de `/dev/shm`. Para 4 workers: ~8 GB de RAM livre, 4 vCPUs e ~10 GB de disco para a imagem.
+**Dimensionamento:** cada worker tem limite de 2 GB de RAM e 1 vCPU (`WORKER_MEM_LIMIT`, `WORKER_CPUS`)
+e 2 GB de `/dev/shm`, mas um robô típico de tribunal usa em média ~0,2 vCPU e até ~1,3 GB. O teste de carga
+mediu **~2,25 workers por vCPU** (9 numa máquina de 4 vCPU/16 GB, 18 numa de 8 vCPU/32 GB) e ~10 GB de disco
+para a imagem. Números, custos (VPS x Fargate) e como medir na sua máquina: [docs/SIZING.md](../../docs/SIZING.md).
 
 ## 2a. Com Docker Compose
 

@@ -7,6 +7,7 @@ qualidade** — `scripts/test-image.sh` — e nenhuma falha de teste é mascarad
 |---|---|---|---|
 | `tests/unit/` | host, sem Docker | ~5 s | todo PR (`ci.yml` → `unit-tests`) |
 | `scripts/test-image.sh` | dentro da imagem | ~3–5 min | todo PR, **antes de todo release**, toda noite |
+| `scripts/load-test.py` | N containers da imagem publicada | ~50 min | manual (`load-test.yml`) ou na sua máquina; [SIZING.md](SIZING.md) |
 
 O portão roda duas vezes: na imagem amd64 (`:latest`, runner `ubuntu-latest`) e na arm64
 (`:latest-arm64`, runner `ubuntu-24.04-arm`, nativo, sem emulação). Os mesmos cenários valem para as duas;
@@ -120,6 +121,7 @@ docker run --rm --shm-size=2g -v "$PWD:/repo:ro" -w /tmp -e USE_XVFB=1 -e USE_OP
 | `ci.yml` | todo PR e push na `main` | `unit-tests` → build com as flags do release → `test-image.sh` → ClearCote (informativo) |
 | `build-push-ghcr.yml` | push na `main` que muda `Dockerfile.trixie`, `requirements.txt` ou `image/**` (ou manual) | build (sem push) → `test-image.sh` na **mesma** imagem → diff com a `:latest` atual → `docker push` das tags `latest`, `sha-<7>`, `YYYYMMDD-HHMMSS` → GitHub Release (`scripts/release-notes.sh`: digest, PRs, mudanças na imagem, rollback) |
 | `security.yml` | todo dia 06:43 (Brasília) e manual | `scripts/vuln-scan.py` na `:latest` e na `:latest-arm64` (base OSV) → `scripts/vuln-fix.py` → PR `security/auto-fix` com o CI disparado nele + issue quando precisa de uma pessoa; vermelho com dependência comprometida ([VULNERABILITIES.md](VULNERABILITIES.md)) |
+| `load-test.yml` | manual, e numa branch que muda `scripts/load-test.py`/`tests/load/` | teste de carga na `:latest` e na `:latest-arm64` (4 vCPU, 16 GB): containers por máquina, lentidão do passo, falhas, CPU/RAM; resumo na execução e `resultado.json` nos artefatos ([SIZING.md](SIZING.md)) |
 | `nightly.yml` | todo dia 04:17 (Brasília) e manual | build **sem cache** + `test-image.sh` + relatório do que mudaria (Debian/PyPI) + **canário do SeleniumBase** (o mais novo do PyPI com `browser_stability.py`; verde = pode subir `SELENIUMBASE_VERSION`) + variante com FFmpeg (gravação de tela) + ACs da ICP-Brasil x ITI (falha se o ITI publicou AC nova: rode `scripts/update-icp-brasil.py`) |
 
 Se o portão falhar no release, **nada é publicado** e a `:latest` atual continua em
