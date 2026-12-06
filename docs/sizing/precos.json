@@ -7,7 +7,8 @@
     "origem": "scripts/load-test.py no GitHub Actions (4 vCPU, 16 GB; x86 Xeon 8573C e ARM Neoverse N2), --cpus 1 --memory 2g, PJeOffice ligado",
     "containers_por_vcpu": 2.25,
     "containers_por_vcpu_lento": 3.0,
-    "mem_pico_container_mb": 1265,
+    "containers_por_vcpu_arm": 3.0,
+    "mem_pico_container_mb": 1270,
     "reserva_maquina_mb": 1536
   },
   "opcoes": [

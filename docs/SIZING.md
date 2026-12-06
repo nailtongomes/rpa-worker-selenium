@@ -8,11 +8,11 @@ Para refazer (imagem nova, scripts mais pesados, outra máquina ou preços novos
 
 | Máquina | Workers (passo até 2x mais lento) | Limite aceitando o passo ~3x mais lento | O que limita |
 |---|---:|---:|---|
-| 4 vCPU, 16 GB | **9** | 11 | CPU (a RAM dá 11) |
-| 4 vCPU, 24 GB | **9** | 12 | CPU (a RAM dá 18: sobram ~11 GB) |
-| 8 vCPU, 32 GB | **18** | 24 | CPU (a RAM dá 24) |
+| 4 vCPU, 16 GB | **9** (ARM: 11) | 11 | CPU (a RAM dá 11) |
+| 4 vCPU, 24 GB | **9** (ARM: 12) | 12 (ARM: 15) | CPU (a RAM dá 18: sobram ~11 GB) |
+| 8 vCPU, 32 GB | **18** (ARM: 24) | 24 | CPU (a RAM dá 24) |
 
-- **~2,25 workers por vCPU** e **~1,3 GB de RAM por worker** (pico, com folga). Com esse perfil de robô, a
+- **~2,25 workers por vCPU no x86** (~3 no ARM) e **~1,3 GB de RAM por worker** (pico, com folga). Com esse perfil de robô, a
   proporção certa é **~3 GB de RAM por vCPU**. A máquina de 4 vCPU/24 GB paga RAM que não vai usar:
   4 vCPU/16 GB roda os mesmos 9 workers, e 8 vCPU/32 GB roda o dobro.
 - **VPS sai de 10 a 20 vezes mais barata que o Fargate** para workers que ficam ocupados boa parte do dia.
@@ -37,40 +37,45 @@ A carga sintética ficou parecida com a de produção (`RESOURCE_SUMMARY` de uma
 | Produção: `ajus_peticionar.py` (Chrome) | 0,10 | 0,46 | 878 |
 | Produção: `ajus_painel_pje.py` (Firefox) | 0,30 | 1,00 | 850 |
 | Produção: `36406195876.py` (Firefox, 47 min) | 0,21 | 0,97 | 1.071 |
-| Sintético (mistura dos 3 perfis) | 0,19–0,25 | 0,71–0,78 | 915–1.084 (mediana), 1.265 (máx.) |
+| Sintético (mistura dos 3 perfis) | 0,18–0,24 | 0,71–0,78 | 925–1.078 (mediana), 1.270 (máx.) |
 
 A memória do sintético ficou um pouco **acima** da de produção, então a conta da RAM é conservadora.
 
 O nível **passa** quando não há falha nem OOM, o passo p95 (abrir a tela, montar e filtrar) fica até 2x
 o tempo do primeiro nível e a máquina mantém mais de 8% de memória livre.
 
+Medição mais recente (o teste rodou duas vezes no mesmo dia; a primeira deu os mesmos números no x86 e
+reprovou o ARM com 12 containers por pouco, 2,3x, por isso o ARM aparece com faixa).
+
 ### Resultado: runner x86 (4 vCPU Xeon Platinum 8573C, 16 GB)
 
 | Containers | Passo p95 (s): painel · peticionar · processo | Lentidão | Browser abre p95 (s) | CPU da máquina média / p95 | Memória usada pico | Passos por container | Resultado |
 |---:|---|---:|---:|---|---:|---:|---|
-| 3 | 0,75 · 1,28 · 0,70 | 1,0x | 5,7 | 15% / 28% | 4,1 GB | 77 | ✅ |
-| 6 | 1,06 · 1,76 · 0,82 | 1,4x | 8,5 | 33% / 54% | 6,8 GB | 80 | ✅ |
-| 9 | 1,26 · 2,25 · 1,20 | 1,8x | 12,1 | 48% / 75% | 9,5 GB | 77 | ✅ |
-| 12 | 2,39 · 3,62 · 2,26 | 3,2x | 16,9 | 68% / 97% | 11,9 GB | 72 | ❌ lento (0 falhas) |
+| 3 | 0,76 · 1,23 · 0,64 | 1,0x | 5,7 | 14% / 30% | 4,1 GB | 78 | ✅ |
+| 6 | 0,95 · 1,52 · 0,84 | 1,3x | 7,0 | 30% / 48% | 6,8 GB | 82 | ✅ |
+| 9 | 1,27 · 2,07 · 1,21 | 1,9x | 10,3 | 46% / 75% | 9,4 GB | 78 | ✅ |
+| 12 | 2,35 · 3,09 · 2,09 | 3,3x | 16,5 | 64% / 97% | 12,3 GB | 74 | ❌ lento (0 falhas) |
 
 ### Resultado: runner ARM (4 vCPU Neoverse N2, 16 GB)
 
 | Containers | Passo p95 (s): painel · peticionar · processo | Lentidão | Browser abre p95 (s) | CPU da máquina média / p95 | Memória usada pico | Passos por container | Resultado |
 |---:|---|---:|---:|---|---:|---:|---|
-| 3 | 0,61 · 1,22 · 0,55 | 1,0x | 4,6 | 13% / 26% | 3,8 GB | 79 | ✅ |
-| 6 | 0,67 · 1,18 · 0,59 | 1,1x | 4,5 | 27% / 43% | 6,3 GB | 84 | ✅ |
-| 9 | 0,83 · 1,28 · 0,78 | 1,4x | 5,4 | 41% / 67% | 8,8 GB | 82 | ✅ |
-| 12 | 1,21 · 2,14 · 1,25 | 2,3x | 8,8 | 54% / 81% | 12,1 GB | 80 | ❌ lento (0 falhas) |
+| 3 | 0,56 · 1,05 · 0,55 | 1,0x | 4,7 | 12% / 25% | 3,8 GB | 80 | ✅ |
+| 6 | 0,62 · 1,16 · 0,55 | 1,1x | 4,3 | 25% / 43% | 6,4 GB | 85 | ✅ |
+| 9 | 0,70 · 1,14 · 0,68 | 1,3x | 4,9 | 36% / 56% | 9,0 GB | 83 | ✅ |
+| 12 | 0,97 · 1,42 · 0,85 | 1,7x | 6,0 | 51% / 78% | 11,9 GB | 82 | ✅ (na 1ª rodada: 2,3x ❌) |
+| 15 | 1,44 · 2,55 · 1,41 | 2,6x | 11,4 | 61% / 87% | 13,7 GB | 80 | ❌ lento (0 falhas) |
 
 O que os números dizem:
 
 - **Nenhuma falha, nenhum OOM em nenhum nível.** O limite não é o browser quebrar: é a CPU. A partir de ~70%
   de CPU média na máquina, os picos de vários containers coincidem e cada passo espera a vez.
-- **A vazão continua subindo com 12** (passos por container quase iguais), porque o robô passa a maior parte do
+- **A vazão continua subindo além do limite** (passos por container quase iguais, mesmo com 15 no ARM), porque o robô passa a maior parte do
   tempo esperando. O custo é a latência: no x86, abrir o browser leva 17 s no p95 (contra 6 s), e um
   `WebDriverWait` curto (10 s) começa a estourar. Com 12, deixe os timeouts dos scripts folgados.
-- **O ARM aguentou melhor que o x86** na mesma quantidade de vCPU (em geral, no ARM cada vCPU é um núcleo
-  físico; no x86, um hyperthread). Para VPS ARM (Ampere/Graviton) a projeção é conservadora.
+- **O ARM aguentou ~30% mais que o x86** na mesma quantidade de vCPU (em geral, no ARM cada vCPU é um núcleo
+  físico; no x86, um hyperthread). Para VPS ARM (Ampere/Graviton), conte com 9 a 12 por 4 vCPU; a calculadora
+  usa o número do x86 (2,25 por vCPU), o mais conservador.
 - **Atenção:** os runners do GitHub têm vCPU dedicada e rápida. Em VPS barata a vCPU costuma ser compartilhada
   (o vizinho também usa). Conte com **até 30% menos**, até rodar o teste na sua máquina (veja abaixo).
 
