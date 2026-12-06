@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Painel de processos (carga sintética)</title>
+<style>
+  body { font-family: sans-serif; margin: 12px; }
+  table { border-collapse: collapse; font-size: 12px; }
+  td, th { border: 1px solid #ccc; padding: 2px 6px; }
+  tr:nth-child(even) { background: #f4f4f4; }
+  .urgente { color: #b00; font-weight: bold; }
+</style>
+</head>
+<body>
+<!-- Página de teste de carga: imita uma tela pesada de tribunal (tabela grande, ordenação,
+     filtro e re-render no clique). ?rows=N controla o peso; #pronto aparece quando terminou. -->
+<h1>Expedientes</h1>
+<p><input id="busca" value="URGENTE"> <button id="filtrar">Filtrar</button> <span id="estado">carregando...</span></p>
+<table><thead><tr><th>#</th><th>Processo</th><th>Classe</th><th>Parte</th><th>Prazo</th><th>Situação</th></tr></thead>
+<tbody id="corpo"></tbody></table>
+<script>
+(function () {
+  const params = new URLSearchParams(location.search);
+  const rows = Math.max(10, parseInt(params.get("rows") || "3000", 10));
+  let seed = parseInt(params.get("seed") || "1", 10) || 1;
+  const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const word = (n) => Array.from({length: n}, () => String.fromCharCode(97 + Math.floor(rand() * 26))).join("");
+  const classes = ["Procedimento Comum", "Execução Fiscal", "Mandado de Segurança", "Cumprimento de Sentença"];
+  const situacoes = ["Aberto", "URGENTE", "Ciente", "Respondido"];
+  const dados = Array.from({length: rows}, (_, i) => ({
+    i,
+    processo: `${String(Math.floor(rand() * 1e7)).padStart(7, "0")}-${Math.floor(rand() * 90 + 10)}.2026.8.20.0001`,
+    classe: classes[Math.floor(rand() * classes.length)],
+    parte: `${word(7)} ${word(9)} ${word(6)}`.toUpperCase(),
+    prazo: new Date(2026, 11, 1 + Math.floor(rand() * 60)).toISOString().slice(0, 10),
+    situacao: situacoes[Math.floor(rand() * situacoes.length)],
+  }));
+  function render(lista) {
+    const corpo = document.getElementById("corpo");
+    corpo.textContent = "";
+    const frag = document.createDocumentFragment();
+    for (const d of lista) {
+      const tr = document.createElement("tr");
+      for (const v of [d.i, d.processo, d.classe, d.parte, d.prazo, d.situacao]) {
+        const td = document.createElement("td");
+        td.textContent = v;
+        if (v === "URGENTE") td.className = "urgente";
+        tr.appendChild(td);
+      }
+      frag.appendChild(tr);
+    }
+    corpo.appendChild(frag);
+    // força layout, como uma tela real que mede a tabela depois de montar
+    return corpo.getBoundingClientRect().height;
+  }
+  function processar() {
+    const ordenados = dados.slice().sort((a, b) => a.prazo.localeCompare(b.prazo) || a.parte.localeCompare(b.parte));
+    let soma = 0;
+    for (const d of ordenados) for (let k = 0; k < d.parte.length; k++) soma = (soma * 31 + d.parte.charCodeAt(k)) % 1000003;
+    return [ordenados, soma];
+  }
+  const [ordenados, soma] = processar();
+  render(ordenados);
+  const estado = document.getElementById("estado");
+  estado.textContent = `${rows} linhas, soma ${soma}`;
+  document.getElementById("filtrar").addEventListener("click", () => {
+    const termo = document.getElementById("busca").value;
+    const lista = ordenados.filter((d) => d.situacao === termo || d.parte.includes(termo));
+    render(lista.length ? lista : ordenados);
+    estado.textContent = `filtrado: ${lista.length}`;
+    estado.setAttribute("data-filtro", String(lista.length));
+  });
+  const pronto = document.createElement("div");
+  pronto.id = "pronto";
+  pronto.textContent = String(soma);
+  document.body.appendChild(pronto);
+})();
+</script>
+</body>
+</html>

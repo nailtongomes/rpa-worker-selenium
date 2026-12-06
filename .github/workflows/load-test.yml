@@ -1,0 +1,88 @@
+name: Teste de carga (workers por máquina)
+
+# Quantos containers cabem numa máquina de 4 vCPU (runner do GitHub: 4 vCPU, 16 GB)?
+# Roda scripts/load-test.py com a imagem publicada (:latest e :latest-arm64). Não publica nada.
+on:
+  workflow_dispatch:
+    inputs:
+      levels:
+        description: 'Containers por nível (o primeiro é a referência)'
+        default: '3,6,9,12,15,18'
+      duration:
+        description: 'Segundos de trabalho de cada container'
+        default: '360'
+      cpus:
+        description: '--cpus de cada container (0 = sem limite)'
+        default: '1.0'
+      pjeoffice:
+        description: 'PJeOffice ligado (1) ou não (0)'
+        default: '1'
+  # mudou o teste de carga numa branch: roda para conferir
+  push:
+    branches-ignore: [main]
+    paths:
+      - 'scripts/load-test.py'
+      - 'tests/load/**'
+      - '.github/workflows/load-test.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: load-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  load:
+    name: carga (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            suffix: ''
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            suffix: '-arm64'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}:latest${{ matrix.suffix }}
+      LEVELS: ${{ inputs.levels || '3,6,9,12,15,18' }}
+      DURATION: ${{ inputs.duration || '360' }}
+      CPUS: ${{ inputs.cpus || '1.0' }}
+      PJEOFFICE: ${{ inputs.pjeoffice || '1' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Máquina
+        run: |
+          nproc
+          free -m
+          lscpu | grep -E 'Model name|^CPU\(s\)|Thread|MHz' || true
+          df -h /
+
+      - name: Baixar a imagem
+        run: docker pull "$IMAGE"
+
+      - name: Teste de carga
+        run: |
+          python3 scripts/load-test.py --image "$IMAGE" --levels "$LEVELS" --duration "$DURATION" \
+            --cpus "$CPUS" --pjeoffice "$PJEOFFICE" --target-ram-gb 24 --out load-results
+
+      - name: Resumo
+        if: always()
+        run: |
+          if [ -f load-results/resultado.md ]; then
+            cat load-results/resultado.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Resultados
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: load-results-${{ matrix.arch }}
+          path: load-results/
+          retention-days: 30
