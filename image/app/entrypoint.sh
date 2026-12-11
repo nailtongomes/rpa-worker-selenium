@@ -1127,6 +1127,10 @@ download_script_with_retry() {
             echo "$(log_timestamp) ✅ Script downloaded successfully"
             return 0
         fi
+        if [ "$rc" -eq 4 ]; then
+            echo "$(log_timestamp) SCRIPT_PROTECTION failed"
+            return 1
+        fi
         if [ "$rc" -eq 3 ]; then
             echo "$(log_timestamp) ❌ The downloaded script does not match SCRIPT_SHA256: not running it"
             return 1
@@ -1177,10 +1181,11 @@ import os
 import sys
 sys.path.insert(0, '/app')
 from script_downloader import get_filename_from_url
+from script_protection import artifact_name
 
 url = os.getenv('SCRIPT_URL')
 if url:
-    print(f'/tmp/{get_filename_from_url(url)}')
+    print(f'/tmp/{artifact_name(get_filename_from_url(url))}')
 else:
     sys.exit(1)
 ")

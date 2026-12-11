@@ -385,6 +385,30 @@ variáveis, liste os nomes em `WORKER_MASK_VARS` (ex.: `WORKER_MASK_VARS=CLIENTE
 próprio JSON das variáveis). Valores com menos
 de 4 caracteres não são mascarados. O `docker logs` mostra a saída do script como ela é.
 
+### Proteção contra leitura casual (`SCRIPT_PROTECTION`)
+
+No monitor web do shutup-and-run (perfil server), inclua `"SCRIPT_PROTECTION": "compiled"`
+no objeto `env` da tarefa que inicia o container Linux. Escolha o modo na criação do container.
+
+| Modo | Arquivo usado pelo Python |
+|---|---|
+| `off` (padrão) | Fonte original, como nas versões anteriores |
+| `minify` | Python reescrito por `ast.unparse`, sem comentários comuns, com formatação normalizada. Mantém nomes e docstrings. As linhas de erro podem mudar. |
+| `compiled` | Bytecode CPython `.pyc` local. Helpers continuam importáveis pelo nome do módulo. Código que lê o próprio fonte ou depende de `__file__` terminar em `.py` pode exigir adaptação. |
+
+Vale para `SCRIPT_URL` e `HELPER_URLS` em execução única e loop e para o script do POST
+`/task` no standby. O POST não pode trocar o modo. Arquivos montados, repositórios clonados
+e downloads feitos pelo próprio script ficam fora. Use um diretório de helpers exclusivo e limpo.
+Em `compiled`, um helper `.py` preexistente impediria a importação do `.pyc` e causa erro.
+
+Nos modos protegidos, o worker prepara o arquivo em diretório temporário privado e publica o
+resultado por substituição atômica. O `SCRIPT_SHA256` da execução única e do loop confere o
+original antes da transformação. Falha de transformação ou de download de helper interrompe
+a execução. A limpeza do temporário ocorre na saída normal e nas exceções tratadas.
+
+**Limite de proteção** — o original chega ao host. Administradores podem recuperá-lo ou
+alterar a configuração. Bytecode é reversível e mantém constantes. Não inclua segredos no código.
+
 ### Conferir o script baixado (`SCRIPT_SHA256`)
 
 Com `SCRIPT_SHA256=<saída do sha256sum>`, o worker só executa o `SCRIPT_URL` se o arquivo baixado
@@ -658,6 +682,7 @@ antigo (aceitar o fallback via `requests`).
 | Variável | Padrão | Descrição |
 |---|---|---|
 | `SCRIPT_URL` | — | Script Python baixado para `/tmp/` e executado |
+| `SCRIPT_PROTECTION` | `off` | Formato dos scripts baixados (`off`, `minify` ou `compiled`) |
 | `SCRIPT_SHA256` | — | Hash esperado do `SCRIPT_URL`; diferente, o script não roda (exit 1, sem nova tentativa) |
 | `HELPER_URLS` | — | Scripts auxiliares (separados por vírgula), salvos em `/app/src` |
 | `WORKER_MODE` | `pull` | `pull` (baixa e executa) ou `standby` (servidor HTTP em `/app/task_server.py`) |

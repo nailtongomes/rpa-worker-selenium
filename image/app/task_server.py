@@ -34,6 +34,7 @@ import pathlib
 import uuid
 from datetime import datetime
 from flask import Flask, request, jsonify
+import script_protection as protection
 from script_downloader import download_file, get_filename_from_url, mask_text, mask_url
 import worker_env
 import worker_events
@@ -219,13 +220,16 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
         # Set SCRIPT_URL for script_downloader.py
         os.environ["SCRIPT_URL"] = script_url
         
-        # Download using script_downloader
-        if not download_file(script_url, str(destination)):
-            print(f"{log_timestamp()} ❌ Failed to download script")
-            return
-        
-        # Make the script executable
-        os.chmod(destination, 0o755)
+        if protection.mode() == "off":
+            if not download_file(script_url, str(destination)):
+                print(f"{log_timestamp()} ❌ Failed to download script")
+                return
+            os.chmod(destination, 0o755)
+        else:
+            prepared = protection.prepare(script_url, destination, download_file)
+            if not prepared:
+                raise protection.ProtectionError("Script download failed")
+            destination = pathlib.Path(prepared)
         print(f"{log_timestamp()} ✅ Script downloaded successfully: {destination}")
         
         # If there's a payload, save it to a JSON file that the script can read

@@ -327,7 +327,8 @@ print("SERVIDOR-CONTINUOU")
 
 
 @pytest.mark.parametrize("script, code", [("print('TAREFA-OK')", 0), ("raise SystemExit(3)", 0)])
-def test_server_process_ends_after_the_task(tmp_path, script, code):
+@pytest.mark.parametrize("protection", ["off", "minify", "compiled"])
+def test_server_process_ends_after_the_task(tmp_path, script, code, protection):
     """Antes, o sys.exit() rodava na thread da tarefa: só a thread acabava e o container não reiniciava."""
     import pathlib
     app = str(pathlib.Path(task_server.__file__).resolve().parent)
@@ -335,9 +336,11 @@ def test_server_process_ends_after_the_task(tmp_path, script, code):
     child = _SERVER_AFTER_TASK.format(app=app, script=script, name=name)
     try:
         result = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=25,
-                                env={**os.environ, "RESOURCE_SUMMARY": "0", "WORKER_TIMEOUT": "20"})
+                                env={**os.environ, "SCRIPT_PROTECTION": protection,
+                                     "RESOURCE_SUMMARY": "0", "WORKER_TIMEOUT": "20"})
     finally:
         pathlib.Path("/tmp", name).unlink(missing_ok=True)
+        pathlib.Path("/tmp", name + "c").unlink(missing_ok=True)
     assert result.returncode == code, result.stdout + result.stderr
     assert "Triggering container restart" in result.stdout and "SERVIDOR-CONTINUOU" not in result.stdout
     assert ("TAREFA-OK" in result.stdout) == (script.startswith("print"))
