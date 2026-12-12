@@ -80,7 +80,7 @@ LOCAL_ONLY_NAMES = {"DISPLAY", "FIREFOX_PROFILE_DIR"}
 # (WORKER_ENV_REFRESH) não as muda e uma tarefa do standby não pode trazê-las
 STARTUP_PREFIXES = ("USE_", "SCREEN_", "VNC_", "NOVNC_", "EGRESS_", "PJEOFFICE_", "TASK_", "PREFLIGHT_",
                     "LOG_POST_")
-STARTUP_NAMES = {"WORKER_MODE", "WORKER_LOOP", "WORKER_STATUS", "WORKER_DEADLINE_ENFORCE", "CHROME_PROFILE_URL",
+STARTUP_NAMES = {"SCRIPT_PROTECTION", "WORKER_MODE", "WORKER_LOOP", "WORKER_STATUS", "WORKER_DEADLINE_ENFORCE", "CHROME_PROFILE_URL",
                  "DISPLAY", "FIREFOX_PROFILE_DIR", "LOG_MAX_MB"}
 # Controlam o loop ou o download do script: no standby quem manda é o próprio POST /task
 TASK_DENIED_NAMES = {
@@ -97,6 +97,7 @@ _PORT = r"(?:[1-9][0-9]{0,4})"
 _HTTP = r"https?://\S+"
 # Formato das variáveis da imagem (as outras, do seu script, passam como vierem)
 FORMATS = {
+    "SCRIPT_PROTECTION": (r"off|minify|compiled", "off, minify ou compiled"),
     **{name: (r"[01]", "0 ou 1") for name in (
         "USE_XVFB", "USE_OPENBOX", "USE_VNC", "USE_NOVNC", "USE_PJEOFFICE", "USE_SCREEN_RECORDING",
         "WORKER_LOOP", "WORKER_CLEANUP", "WORKER_STATUS", "WORKER_DEADLINE_ENFORCE", "RESOURCE_SUMMARY",

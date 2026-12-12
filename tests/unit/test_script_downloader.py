@@ -256,3 +256,40 @@ def test_script_sha256_mismatch_deletes_and_exits_3(http_server, tmp_path, monke
     assert rc == sd.EXIT_HASH_MISMATCH == 3
     assert not target.exists()  # nunca roda um script trocado
     assert "ERROR" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", ["off", "minify", "compiled"])
+def test_download_and_run_with_helper(mode, monkeypatch, tmp_path):
+    source = b"# business comment\nfrom helper import value\nprint( value )\n"
+    helper = b"# business comment\nvalue = 42\n"
+    monkeypatch.setenv("SCRIPT_PROTECTION", mode)
+    monkeypatch.setenv("SCRIPT_SHA256", hashlib.sha256(source).hexdigest())
+    monkeypatch.setenv("SCRIPT_URL", "https://x/run.py")
+    monkeypatch.setenv("HELPER_URLS", "https://x/helper.py")
+    monkeypatch.setenv("SCRIPTS_DIR", str(tmp_path))
+    download = sd.download_main_script
+    monkeypatch.setattr(sd, "download_main_script", lambda url: download(url, tmp_path))
+    monkeypatch.setattr(sd, "download_file", lambda url, path: path.write_bytes(
+        helper if url.endswith("helper.py") else source))
+    assert sd.main([]) == 0
+    suffix = ".pyc" if mode == "compiled" else ".py"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["helper" + suffix, "run" + suffix]
+    for path in tmp_path.iterdir():
+        assert (b"business comment" in path.read_bytes()) == (mode == "off")
+    assert subprocess.check_output([sys.executable, str(tmp_path / ("run" + suffix))]) == b"42\n"
+
+
+@pytest.mark.parametrize("mode,expected,rc", [
+    ("invalid", "", 4), ("minify", "", 4), ("compiled", "", 4), ("compiled", "0" * 64, 3),
+])
+def test_protection_failure(mode, expected, rc, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SCRIPT_PROTECTION", mode)
+    monkeypatch.setenv("SCRIPT_SHA256", expected)
+    monkeypatch.delenv("HELPER_URLS", raising=False)
+    monkeypatch.setenv("SCRIPT_URL", "https://x/run.py")
+    download = sd.download_main_script
+    monkeypatch.setattr(sd, "download_main_script", lambda url: download(url, tmp_path))
+    monkeypatch.setattr(sd, "download_file", lambda url, path: path.write_bytes(b"PRIVATE_LINE = ("))
+    assert sd.main([]) == rc
+    assert not list(tmp_path.iterdir())
+    assert "PRIVATE_LINE" not in capsys.readouterr().out

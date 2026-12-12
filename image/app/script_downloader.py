@@ -15,6 +15,7 @@ import os
 import sys
 import pathlib
 import requests
+import script_protection as protection
 import hashlib
 import re
 from urllib.parse import urlparse, urlsplit, urlunsplit, parse_qs, unquote
@@ -246,6 +247,10 @@ def download_main_script(script_url, temp_dir="/tmp"):
     filename = get_filename_from_url(script_url)
     destination = temp_path / filename
     
+    if protection.mode() != "off":
+        expected = os.getenv("SCRIPT_SHA256", "").strip()
+        return protection.prepare(script_url, destination, download_file,
+                                  lambda path: not expected or verify_sha256(path, expected))
     if download_file(script_url, destination):
         # Make the script executable
         os.chmod(destination, 0o755)
@@ -289,7 +294,12 @@ def download_helper_scripts(helper_urls, scripts_dir="/app/src"):
         filename = get_filename_from_url(url)
         destination = scripts_path / filename
         
-        if download_file(url, destination):
+        if protection.mode() != "off":
+            path = protection.prepare(url, destination, download_file, helper=True)
+            if not path:
+                raise protection.ProtectionError("Helper download failed")
+            downloaded.append(path)
+        elif download_file(url, destination):
             os.chmod(destination, 0o644)
             downloaded.append(str(destination))
         else:
@@ -321,6 +331,17 @@ def main(argv=None):
     print(f"[downloader] HELPER_URLS: {helpers or 'Not set'}")
     print(f"[downloader] SCRIPTS_DIR: {scripts_dir}")
     
+    try:
+        return _run(script_url, helper_urls, scripts_dir)
+    except protection.HashMismatch:
+        return EXIT_HASH_MISMATCH
+    except protection.ProtectionError as exc:
+        print(f"[downloader] ERROR: {exc}")
+        return 4
+
+
+def _run(script_url, helper_urls, scripts_dir):
+    selected = protection.mode()
     # Download helper scripts first (if any)
     if helper_urls:
         download_helper_scripts(helper_urls, scripts_dir)
@@ -330,7 +351,7 @@ def main(argv=None):
         main_script_path = download_main_script(script_url)
         
         expected = os.getenv("SCRIPT_SHA256", "").strip()
-        if main_script_path and expected and not verify_sha256(main_script_path, expected):
+        if selected == "off" and main_script_path and expected and not verify_sha256(main_script_path, expected):
             return EXIT_HASH_MISMATCH
         if main_script_path:
             print(f"[downloader] Main script ready: {main_script_path}")
