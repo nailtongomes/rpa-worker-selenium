@@ -247,10 +247,15 @@ def download_main_script(script_url, temp_dir="/tmp"):
     filename = get_filename_from_url(script_url)
     destination = temp_path / filename
     
-    if protection.mode() != "off":
+    run_dir = None
+    if os.getenv("SCRIPT_CLEANUP") == "1":
+        run_dir = os.getenv("_WORKER_RUN_DIR")
+        if not run_dir:
+            raise protection.ProtectionError("Missing private run directory")
+    if protection.mode() != "off" or run_dir:
         expected = os.getenv("SCRIPT_SHA256", "").strip()
         return protection.prepare(script_url, destination, download_file,
-                                  lambda path: not expected or verify_sha256(path, expected))
+                                  lambda path: not expected or verify_sha256(path, expected), run_dir=run_dir)
     if download_file(script_url, destination):
         # Make the script executable
         os.chmod(destination, 0o755)
@@ -351,7 +356,8 @@ def _run(script_url, helper_urls, scripts_dir):
         main_script_path = download_main_script(script_url)
         
         expected = os.getenv("SCRIPT_SHA256", "").strip()
-        if selected == "off" and main_script_path and expected and not verify_sha256(main_script_path, expected):
+        if (selected == "off" and os.getenv("SCRIPT_CLEANUP") != "1" and main_script_path
+                and expected and not verify_sha256(main_script_path, expected)):
             return EXIT_HASH_MISMATCH
         if main_script_path:
             print(f"[downloader] Main script ready: {main_script_path}")

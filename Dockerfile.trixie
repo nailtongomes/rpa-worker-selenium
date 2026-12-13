@@ -96,7 +96,7 @@ COPY --from=debian:trixie /usr/share/locale/pt_BR/ /usr/share/locale/pt_BR/
 # when Debian already ships the fix for a vulnerable package or a Python pin moves. A new value
 # rebuilds the runtime from here on (cache miss), and `apt-get upgrade` brings the base image's own
 # packages to the current trixie/trixie-security versions too.
-ARG SECURITY_REFRESH=""
+ARG SECURITY_REFRESH="6313a6b28935"
 
 # Timezone + locale Brasil
 RUN apt-get update && \

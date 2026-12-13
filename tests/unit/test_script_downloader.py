@@ -293,3 +293,43 @@ def test_protection_failure(mode, expected, rc, tmp_path, monkeypatch, capsys):
     assert sd.main([]) == rc
     assert not list(tmp_path.iterdir())
     assert "PRIVATE_LINE" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", ["off", "minify", "compiled"])
+@pytest.mark.parametrize("action", ["normal", "replace", "collision", "symlink", "bad_hash"])
+def test_cleanup_owns_only_its_main(tmp_path, monkeypatch, mode, action):
+    folder = tmp_path / ".worker-run-test"
+    folder.mkdir()
+    data = b"print('hello')\n"
+    monkeypatch.setenv("SCRIPT_CLEANUP", "1")
+    monkeypatch.setenv("_WORKER_RUN_DIR", str(folder))
+    monkeypatch.setenv("SCRIPT_PROTECTION", mode)
+    monkeypatch.setenv("SCRIPT_SHA256", "0" * 64 if action == "bad_hash" else hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(sd, "download_file", lambda url, path: path.write_bytes(data))
+    output = tmp_path / sd.protection.artifact_name("job.py")
+    other = tmp_path / "other"
+    other.write_text("keep")
+    url = "https://x/job.py"
+    if action == "collision":
+        output.write_text("keep")
+        with pytest.raises(sd.protection.ProtectionError):
+            sd.download_main_script(url, tmp_path)
+    elif action == "bad_hash":
+        with pytest.raises(sd.protection.HashMismatch):
+            sd.download_main_script(url, tmp_path)
+    else:
+        assert sd.download_main_script(url, tmp_path) == str(output)
+        assert output.stat().st_mode & 0o777 == 0o700
+        if action == "replace":
+            output.unlink()
+            output.write_text("keep")
+        if action == "symlink":
+            output.unlink()
+            output.symlink_to(other)
+    sd.protection.cleanup(folder, output)
+    assert not folder.exists()
+    assert other.read_text() == "keep"
+    if action in ("normal", "bad_hash"):
+        assert not output.exists()
+    else:
+        assert output.read_text() == "keep"

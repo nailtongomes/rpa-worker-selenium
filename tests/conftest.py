@@ -6,6 +6,7 @@ Layout:
     tests/image/  -> rodam DENTRO da imagem (browsers, display, PJeOffice)
 """
 
+import os
 import pathlib
 
 import pytest
@@ -40,3 +41,14 @@ def entrypoint_text() -> str:
 def _isolated_cache_dir(tmp_path, monkeypatch):
     """smoke_test.py cria CACHE_DIR no import; nunca deixe isso cair em /data."""
     monkeypatch.setenv("CACHE_DIR", str(tmp_path / "cache"))
+
+
+def pytest_terminal_summary(terminalreporter):
+    """Identifica falhas no GitHub sem copiar parâmetros, mensagens ou segredos para anotações."""
+    if os.getenv("GITHUB_ACTIONS") != "true":
+        return
+    for report in terminalreporter.stats.get("failed", ()):
+        path, line, test = report.location
+        crash = getattr(report.longrepr, "reprcrash", None)
+        lineno = crash.lineno if crash and crash.path == path else line + 1
+        terminalreporter.write_line(f"::error file={path},line={lineno}::{test.split('[')[0]} failed")
