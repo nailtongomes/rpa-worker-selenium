@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -544,9 +545,10 @@ def test_fix_rejects_unexpected_version_strings(tmp_path):
 def test_dockerfile_has_the_security_refresh_before_the_first_runtime_apt():
     text = (ROOT / "Dockerfile.trixie").read_text()
     runtime = text[text.index("FROM debian:trixie-slim\n", text.index("STAGE 2")):]
-    arg = runtime.index('ARG SECURITY_REFRESH=""')
+    arg = re.search(r'^ARG SECURITY_REFRESH="(?:[0-9a-f]{12})?"$', runtime, re.M)
+    assert arg is not None
     first_apt = runtime.index("RUN apt-get update")
-    assert arg < first_apt, "o valor novo precisa invalidar o cache do primeiro apt do runtime"
+    assert arg.start() < first_apt, "o valor novo precisa invalidar o cache do primeiro apt do runtime"
     assert "apt-get upgrade -y" in runtime[first_apt:runtime.index("\n\n", first_apt)], \
         "o rebuild precisa trazer também as correções dos pacotes da base"
     assert vuln_fix.apply_dockerfile(text, "abc").count('ARG SECURITY_REFRESH="abc"') == 1

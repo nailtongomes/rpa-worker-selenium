@@ -27,7 +27,7 @@ def artifact_name(name: str) -> str:
     return name + "c" if mode() == "compiled" else name
 
 
-def prepare(url, destination, download, verify=None, *, helper=False):
+def prepare(url, destination, download, verify=None, *, helper=False, run_dir=None):
     """Stage privately, verify the original, then atomically publish the artifact."""
     target = Path(destination)
     selected = mode()
@@ -52,10 +52,46 @@ def prepare(url, destination, download, verify=None, *, helper=False):
                 compile(data, str(target), "exec")
                 result.write_bytes(data)
             else:
-                raise ProtectionError("Expected a protection mode")
+                result = source
             result.chmod(0o600 if helper else 0o700)
-            result.replace(output)
+            if run_dir:
+                # Hold an inode reference across timeout/SIGKILL of the child.
+                # link() refuses any existing destination, including symlinks.
+                marker = Path(run_dir) / "main"
+                os.link(result, marker)
+                os.link(marker, output)
+            else:
+                result.replace(output)
             return str(output)
     except (OSError, SyntaxError, ValueError, RecursionError, py_compile.PyCompileError):
         # Syntax errors can contain proprietary source lines.
         raise ProtectionError("Could not prepare downloaded Python file") from None
+
+
+def cleanup(folder, output):
+    """Only unlink the original inode, never a replacement or symlink."""
+    if not folder:
+        return
+    directory = Path(folder)
+    marker = directory / "main"
+    try:
+        if directory.is_symlink() or not directory.name.startswith(".worker-run-"):
+            return
+        if marker.is_file() and not marker.is_symlink() and output is not None:
+            try:
+                if not output.is_symlink() and output.samefile(marker):
+                    output.unlink()
+            except FileNotFoundError:
+                pass
+        marker.unlink(missing_ok=True)
+        directory.rmdir()
+    except OSError:
+        print("[worker] WARNING: could not remove downloaded script")
+
+
+if __name__ == "__main__":
+    import sys
+    from script_downloader import get_filename_from_url
+
+    name = get_filename_from_url(os.environ["SCRIPT_URL"])
+    cleanup(sys.argv[1], Path("/tmp") / artifact_name(name))

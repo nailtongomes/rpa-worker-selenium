@@ -409,6 +409,31 @@ a execução. A limpeza do temporário ocorre na saída normal e nas exceções 
 **Limite de proteção** — o original chega ao host. Administradores podem recuperá-lo ou
 alterar a configuração. Bytecode é reversível e mantém constantes. Não inclua segredos no código.
 
+### URLs e limpeza do script principal (opcionais)
+
+Para ativar no perfil server do shutup-and-run, configure o `env` do container no monitor web.
+As duas opções são independentes e vêm desligadas. Exemplo com bytecode:
+
+```json
+{"SCRIPT_PROTECTION": "compiled", "SCRIPT_HIDE_URLS": "1", "SCRIPT_CLEANUP": "1"}
+```
+
+- `SCRIPT_HIDE_URLS=1` retira `SCRIPT_URL`, `HELPER_URLS`, `CHROME_PROFILE_URL` e os respectivos
+  nomes com sufixo `_FILE` do ambiente entregue à automação e herdado pelos processos filhos.
+  O supervisor mantém a configuração para repetir downloads e registrar eventos. No standby,
+  o servidor também deixa de colocar a URL da tarefa no ambiente global.
+- `SCRIPT_CLEANUP=1` publica o principal com permissão `0700` no mesmo caminho em `/tmp`.
+  Se o destino já existir ou o sistema de arquivos recusar hard links, a execução falha
+  sem sobrescrever o destino. Ao fim de cada execução, inclusive em erro ou timeout, o worker
+  tenta remover o arquivo se ele ainda for o original. Os helpers permanecem disponíveis.
+  Em parada abrupta podem sobrar arquivos. Verifique o destino antes de reiniciar.
+- Valem para execução única, loop e standby. Defina as opções na criação do container.
+  Uma tarefa enviada via `POST /task` não pode alterá-las.
+
+Essas opções reduzem a exposição acidental. Quem controla o host ainda pode acessar arquivos
+e a configuração original via Docker, inclusive com `docker inspect` ou `docker exec env`.
+Cópias em outros campos, arquivos ou payloads continuam acessíveis. Use URLs de curta duração.
+
 ### Conferir o script baixado (`SCRIPT_SHA256`)
 
 Com `SCRIPT_SHA256=<saída do sha256sum>`, o worker só executa o `SCRIPT_URL` se o arquivo baixado
@@ -682,6 +707,8 @@ antigo (aceitar o fallback via `requests`).
 | Variável | Padrão | Descrição |
 |---|---|---|
 | `SCRIPT_URL` | — | Script Python baixado para `/tmp/` e executado |
+| `SCRIPT_HIDE_URLS` | `0` | Filtra as URLs de download no ambiente da automação |
+| `SCRIPT_CLEANUP` | `0` | Tenta remover o script principal ao fim da execução |
 | `SCRIPT_PROTECTION` | `off` | Formato dos scripts baixados (`off`, `minify` ou `compiled`) |
 | `SCRIPT_SHA256` | — | Hash esperado do `SCRIPT_URL`; diferente, o script não roda (exit 1, sem nova tentativa) |
 | `HELPER_URLS` | — | Scripts auxiliares (separados por vírgula), salvos em `/app/src` |

@@ -273,6 +273,18 @@ scenario_smoke_test() {
         bash -c "sleep 6 && python /app/smoke_test.py"
 }
 
+scenario_private_download() {
+    local log="$RESULTS/logs/private-download.log"
+    run_in_image -e SCRIPT_HIDE_URLS=1 -e SCRIPT_CLEANUP=1 -e SCRIPT_PROTECTION=compiled \
+        -e SCRIPT_URL="$FIXTURE_URL/job_private.py?sig=SECRET-URL" \
+        -e HELPER_URLS="$FIXTURE_URL/helper_mod.py?sig=SECRET-HELPER" \
+        -e WORKER_LOOP=1 -e WORKER_MAX_ITERATIONS=3 -e WORKER_RESTART_DELAY=1 \
+        --entrypoint bash "$IMAGE" -c "${FIXTURE_SERVER}"'sleep 1
+            /app/entrypoint.sh && test ! -e /tmp/job_private.pyc && test -f /app/src/helper_mod.pyc' \
+        > "$log" 2>&1 || return 1
+    [ "$(grep -c "^PRIVATE-JOB-OK" "$log")" -eq 3 ] && ! grep -Eq "SECRET-(URL|HELPER)" "$log"
+}
+
 scenario_worker_loop() {
     # WORKER_LOOP=1: baixa SCRIPT_URL + HELPER_URLS e executa ao menos 2 iterações.
     # As URLs levam usuário/senha, tokens na query e segredo no caminho: nada disso pode aparecer no log.
@@ -1002,6 +1014,7 @@ SCENARIOS=(
     "relay de saída - proxy HTTP e falhas (relay fora do ar, senha errada):scenario_egress_failures"
     "proxy à mão (HTTP(S)_PROXY sem EGRESS_PROXY_URL) - webdriver abre, proxy inacessível para na partida:scenario_manual_proxy"
     "smoke_test.py (falha se o browser falhar):scenario_smoke_test"
+    "download privado e limpeza em três iterações:scenario_private_download"
     "worker em loop (SCRIPT_URL + HELPER_URLS, tokens fora do log):scenario_worker_loop"
     "worker em loop com relay - pula iteração com o relay fora do ar:scenario_egress_loop"
     "worker em loop - script travado (SIGTERM ignorado) morto com SIGKILL e Chrome esquecido fechado:scenario_loop_cleanup"

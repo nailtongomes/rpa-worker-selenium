@@ -31,6 +31,7 @@ import subprocess
 import threading
 import time
 import pathlib
+import tempfile
 import uuid
 from datetime import datetime
 from flask import Flask, request, jsonify
@@ -205,7 +206,8 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
         script_env: Optional environment of the script (the task's "env" applied)
     """
     global task_executing, current_proc
-    
+    run_dir = None
+    destination = None
     try:
         info = run_info(WORKER_TIMEOUT)
         os.environ.update(info)
@@ -217,16 +219,19 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
         temp_path = pathlib.Path("/tmp")
         destination = temp_path / script_name
         
-        # Set SCRIPT_URL for script_downloader.py
-        os.environ["SCRIPT_URL"] = script_url
+        hide = os.getenv("SCRIPT_HIDE_URLS") == "1"
+        if not hide:
+            os.environ["SCRIPT_URL"] = script_url
+        if os.getenv("SCRIPT_CLEANUP") == "1":
+            run_dir = tempfile.mkdtemp(prefix=".worker-run-", dir=temp_path)
         
-        if protection.mode() == "off":
+        if protection.mode() == "off" and not run_dir:
             if not download_file(script_url, str(destination)):
                 print(f"{log_timestamp()} ❌ Failed to download script")
                 return
             os.chmod(destination, 0o755)
         else:
-            prepared = protection.prepare(script_url, destination, download_file)
+            prepared = protection.prepare(script_url, destination, download_file, run_dir=run_dir)
             if not prepared:
                 raise protection.ProtectionError("Script download failed")
             destination = pathlib.Path(prepared)
@@ -249,6 +254,13 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
             env = {**script_env, **{k: os.environ[k] for k in (*info, "SCRIPT_URL", "TASK_PAYLOAD_FILE")
                                     if k in os.environ}}
             secrets = worker_events.secret_values(env)
+
+        if hide:
+            if env is None:
+                env = os.environ.copy()
+            for key in ("SCRIPT_URL", "HELPER_URLS", "CHROME_PROFILE_URL"):
+                env.pop(key, None)
+                env.pop(key + "_FILE", None)
 
         # Execute the script with timeout
         # Own process group: on timeout the whole tree (script, browsers) is killed
@@ -282,6 +294,7 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
             proc.communicate()
             print(f"{log_timestamp()} ⏱️  Script timed out after {WORKER_TIMEOUT}s")
         
+        protection.cleanup(run_dir, destination)
         print(f"{log_timestamp()} 🔄 Triggering container restart...")
         
         # Wait a moment to ensure logs are flushed
@@ -300,6 +313,7 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
         # Still trigger restart even on error to clear memory
         print(f"{log_timestamp()} 🔄 Triggering container restart after error...")
         time.sleep(2)
+        protection.cleanup(run_dir, destination)
         end_server(1)
     
     finally:

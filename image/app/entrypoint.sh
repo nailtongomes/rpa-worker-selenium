@@ -622,6 +622,7 @@ recycle_reason() {
     fi
 }
 
+unset _WORKER_RUN_DIR
 trap handle_sigterm SIGTERM SIGINT
 trap on_exit EXIT
 
@@ -704,8 +705,17 @@ screen_watch_stop() {
     rm -rf /app/tmp/telas
 }
 
+finish_download() {
+    python /app/script_protection.py "$_WORKER_RUN_DIR" || true
+    unset _WORKER_RUN_DIR
+}
+
 # Before each run of the script (single run or loop iteration)
 before_execution() {
+    if [ "${SCRIPT_CLEANUP:-0}" = 1 ] && [ -n "${SCRIPT_URL:-}" ]; then
+        _WORKER_RUN_DIR=$(mktemp -d /tmp/.worker-run-XXXXXXXX) || return 1
+        export _WORKER_RUN_DIR
+    fi
     local prazo=()
     if [ -n "${WORKER_EXEC_DEADLINE:-}" ]; then
         prazo=("execucao.prazo=@at:${WORKER_EXEC_DEADLINE}")
@@ -717,6 +727,7 @@ before_execution() {
 
 # After each run: $1 = exit code, $2 = start (epoch), $3 = "idle" when the script had nothing to do
 after_execution() {
+    if [ -n "${_WORKER_RUN_DIR:-}" ]; then finish_download; fi
     local rc="$1" duration=$(( $(date +%s) - $2 )) result
     case "$rc" in
         0) result=ok ;;
@@ -743,6 +754,7 @@ after_execution() {
 on_exit() {
     local rc=$?
     trap - EXIT
+    if [ -n "${_WORKER_RUN_DIR:-}" ]; then finish_download; fi
     [ -n "$SCREEN_WATCH_PID" ] && kill -TERM "$SCREEN_WATCH_PID" 2>/dev/null
     worker_status fase=encerrado "exit_code=${rc}"
     if log_post_enabled; then
@@ -1155,10 +1167,17 @@ download_script_with_retry() {
 run_measured() {
     local label="$1"
     shift
+    local -a filtered=()
+    if [ "${SCRIPT_HIDE_URLS:-0}" = 1 ]; then
+        filtered=(env -u SCRIPT_URL -u HELPER_URLS -u CHROME_PROFILE_URL
+                  -u SCRIPT_URL_FILE -u HELPER_URLS_FILE -u CHROME_PROFILE_URL_FILE -u _WORKER_RUN_DIR)
+    elif [ -n "${_WORKER_RUN_DIR:-}" ]; then
+        filtered=(env -u _WORKER_RUN_DIR)
+    fi
     if [ "${RESOURCE_SUMMARY}" = "1" ] && [ -f /app/resource_usage.py ]; then
-        python /app/resource_usage.py run --label "${label}" -- "$@"
+        "${filtered[@]}" python /app/resource_usage.py run --label "${label}" -- "$@"
     else
-        "$@"
+        "${filtered[@]}" "$@"
     fi
 }
 

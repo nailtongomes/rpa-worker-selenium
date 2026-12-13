@@ -384,6 +384,8 @@ _TASK = {"script_url": "https://example.com/tarefa.py", "script_name": "tarefa.p
     ({"USE_XVFB": "1"}, None, "USE_XVFB: não vale numa tarefa"),
     ({"WORKER_TIMEOUT": "60"}, None, "WORKER_TIMEOUT: não vale numa tarefa"),
     ({"SCRIPT_URL": "https://x/y.py"}, None, "SCRIPT_URL: não vale numa tarefa"),
+    ({"SCRIPT_CLEANUP": "0"}, None, "SCRIPT_CLEANUP: não vale numa tarefa"),
+    ({"SCRIPT_HIDE_URLS": "0"}, None, "SCRIPT_HIDE_URLS: não vale numa tarefa"),
     ({"PATH": "/tmp"}, None, "PATH: variável do sistema"),
     ({"lote": "1"}, None, "use letras maiúsculas"),
     ({"LOTE": {"a": 1}}, None, "objeto não vira variável"),
@@ -469,3 +471,37 @@ def test_task_env_reaches_the_script_and_secrets_are_masked(tmp_path):
         pathlib.Path("/tmp", name).unlink(missing_ok=True)
     assert "LOTE=42" in result.stdout and "SENHA=***" in result.stdout and "RUN=" in result.stdout, result
     assert "valor-secreto-123" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("mode", ["off", "minify", "compiled"])
+@pytest.mark.parametrize("with_env", [False, True])
+def test_standby_private_download(tmp_path, mode, with_env):
+    from pathlib import Path
+    name = f"private_{tmp_path.name}.py"
+    script = """import os
+assert not {'SCRIPT_URL','HELPER_URLS','CHROME_PROFILE_URL'}.intersection(os.environ)
+print('PRIVATE-OK')
+"""
+    child = _SERVER_AFTER_TASK.format(app=str(Path(task_server.__file__).parent), name=name, script=script)
+    if with_env:
+        child = child.replace('daemon=True', 'kwargs={"script_env": task_server.os.environ.copy()}, daemon=True')
+    env = dict(os.environ, SCRIPT_PROTECTION=mode, SCRIPT_HIDE_URLS="1", SCRIPT_CLEANUP="1",
+               RESOURCE_SUMMARY="0", HELPER_URLS="https://x/SECRET", CHROME_PROFILE_URL="https://x/SECRET")
+    result = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=25, env=env)
+    assert result.returncode == 0 and "PRIVATE-OK" in result.stdout, result
+    assert "SECRET" not in result.stdout + result.stderr
+    assert not Path("/tmp", name).exists() and not Path("/tmp", name + "c").exists()
+
+
+@pytest.mark.parametrize("script,expected", [
+    ("raise SystemExit(7)", "exit code: 7"),
+    ("import time; time.sleep(30)", "timed out"),
+])
+def test_cleanup_after_standby_failure(tmp_path, script, expected):
+    from pathlib import Path
+    name = f"failed_{tmp_path.name}.py"
+    child = _SERVER_AFTER_TASK.format(app=str(Path(task_server.__file__).parent), name=name, script=script)
+    result = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=15,
+                            env=dict(os.environ, SCRIPT_CLEANUP="1", WORKER_TIMEOUT="1", RESOURCE_SUMMARY="0"))
+    assert result.returncode == 0 and expected in result.stdout, result
+    assert not Path("/tmp", name).exists()

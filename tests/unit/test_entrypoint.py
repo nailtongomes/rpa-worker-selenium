@@ -1048,3 +1048,22 @@ def test_unreachable_manual_proxy_stops_the_container(tmp_path, app_dir, require
     assert ("RAN" in result.stdout.splitlines()) == ran
     assert "does not work from this server" in result.stdout and "inacessível" in result.stdout
     assert "SEGREDO" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("hide", ["0", "1"])
+def test_download_urls_only_filtered_in_script(tmp_path, hide):
+    keys = ("SCRIPT_URL", "HELPER_URLS", "CHROME_PROFILE_URL")
+    urls = {k: "private" for k in (*keys, *(key + "_FILE" for key in keys))}
+    child = tmp_path / "child.py"
+    child.write_text(f"""import os, subprocess
+keys = {list(urls)!r}
+assert os.environ['LOTE'] == '42'
+for env in (os.environ, dict(line.split('=', 1) for line in subprocess.check_output(['env'], text=True).splitlines())):
+    assert all((key in env) == {hide == '0'} for key in keys)
+""")
+    call = f'''for i in 1 2 3; do
+    run_measured job python3 "{child}" || exit 1
+    test "$SCRIPT_URL" = private && test "$HELPER_URLS" = private || exit 2
+done'''
+    result = _run_function(tmp_path, ["run_measured"], call, {**urls, "LOTE": "42", "SCRIPT_HIDE_URLS": hide})
+    assert result.returncode == 0, result.stderr
