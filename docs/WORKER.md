@@ -173,10 +173,42 @@ curl -X POST http://localhost:8080/task \
 {
   "status": "accepted",
   "message": "Task accepted and execution started",
+  "run_id": "0b9d2c1e-6a0f-4d3e-9a51-6f5f0c7d2b11",
+  "status_url": "/task/0b9d2c1e-6a0f-4d3e-9a51-6f5f0c7d2b11",
   "script_url": "https://example.com/script.py",
   "script_name": "script.py"
 }
 ```
+
+### Getting the Result
+
+```bash
+curl -H "Authorization: Bearer your-secret-token" http://localhost:8080/task/<run_id>
+```
+
+```json
+{
+  "run_id": "0b9d2c1e-6a0f-4d3e-9a51-6f5f0c7d2b11",
+  "script": "script.py",
+  "estado": "concluido",
+  "exit_code": 1,
+  "causa": "falha",
+  "inicio": "2026-12-21T10:00:00-03:00",
+  "fim": "2026-12-21T10:00:42-03:00",
+  "duracao_s": 42.1,
+  "retorno": {"lote": 7},
+  "erro": {"tipo": "NoSuchElementException", "mensagem": "...", "arquivo": "/tmp/script.py", "linha": 22},
+  "paginas": [{"url": "...", "titulo": "...", "elementos": [{"seletor": "#pesquisar", "tag": "button"}]}],
+  "log": "...", "stderr": "...", "recursos": {"cpu": {}, "memoria": {}}
+}
+```
+
+- `estado`: `executando` (running), `concluido` (finished) or `interrompido` (the container died in the middle).
+- `causa`: `ok`, `falha`, `tempo_esgotado` (timeout), `morto` (OOM/SIGKILL), `download_falhou`, `parado`...
+- `retorno`: the JSON the script wrote to `WORKER_RESULT_FILE`. `erro` and `paginas` only on failure (`PAGE_ON_FAIL`).
+- `GET /tasks` lists the latest tasks. The last 50 results are kept in `/app/logs/runs`.
+- The server exits after each task, so the connection is refused for a few seconds while the container restarts:
+  retry. If the container is recreated (not just restarted), mount a volume on `/app/logs` to keep the results.
 
 ### Payload Fields
 
@@ -198,6 +230,7 @@ curl http://localhost:8080/health
   "status": "healthy",
   "mode": "standby",
   "task_executing": false,
+  "run_id": null,
   "timestamp": "2024-01-15T10:30:45.123456"
 }
 ```

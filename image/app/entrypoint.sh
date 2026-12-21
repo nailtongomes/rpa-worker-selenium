@@ -163,6 +163,11 @@ export SCREENSHOT_ON_FAIL=${SCREENSHOT_ON_FAIL:-0}
 export SCREENSHOT_INTERVAL=${SCREENSHOT_INTERVAL:-10}
 export SCREENSHOT_KEEP=${SCREENSHOT_KEEP:-20}
 
+# Page as text when a script fails (on by default): address, visible text, messages, console errors and
+# the elements with a selector for each, in /app/logs/falhas/<date>/pagina.json. 0 turns it off.
+# See /app/page_summary.py.
+export PAGE_ON_FAIL=${PAGE_ON_FAIL:-1}
+
 # Loop mode: a script exiting with WORKER_IDLE_EXIT_CODE had nothing to do; each such iteration
 # in a row doubles the wait (WORKER_RESTART_DELAY x2, x4...) up to WORKER_IDLE_MAX_DELAY seconds
 export WORKER_IDLE_EXIT_CODE=${WORKER_IDLE_EXIT_CODE:-}
@@ -198,6 +203,7 @@ VNC_PID=""
 NOVNC_PID=""
 EGRESS_PID=""
 CHILD_PID=""
+PAGE_WATCH_PID=""
 SCREEN_WATCH_PID=""
 STOPPED_BY_SIGNAL=0
 
@@ -465,6 +471,7 @@ handle_sigterm() {
     echo "$(log_timestamp) 🛑 Received shutdown signal, cleaning up..."
     stop_script_gracefully || true
     [ -n "$SCREEN_WATCH_PID" ] && kill -TERM "$SCREEN_WATCH_PID" 2>/dev/null || true
+    [ -n "$PAGE_WATCH_PID" ] && kill -TERM "$PAGE_WATCH_PID" 2>/dev/null || true
     [ -n "$NOVNC_PID" ] && kill -TERM "$NOVNC_PID" 2>/dev/null || true
     [ -n "$VNC_PID" ] && kill -TERM "$VNC_PID" 2>/dev/null || true
     [ -n "$FFMPEG_PID" ] && kill -TERM "$FFMPEG_PID" 2>/dev/null || true
@@ -539,6 +546,13 @@ export_run_info() {
     export WORKER_ITERATION="$1" WORKER_EXEC_STARTED_AT="$2" WORKER_EXEC_DEADLINE="${3:-}" WORKER_RUN_ID
     WORKER_RUN_ID="$(new_run_id)"
     rm -f "${WORKER_RESULT_FILE}" 2>/dev/null || true
+    # Only the script's own process loads the hook that writes this file (PYTHONPATH in run_measured)
+    if [ "${PAGE_ON_FAIL:-1}" = "1" ]; then
+        export WORKER_PAGE_FILE=/app/tmp/pagina.json
+        rm -f "${WORKER_PAGE_FILE}" 2>/dev/null || true
+    else
+        unset WORKER_PAGE_FILE
+    fi
     if [ -n "${WORKER_EXEC_DEADLINE}" ]; then
         echo "$(log_timestamp) ⏳ Run ${WORKER_RUN_ID}: deadline $(date -d "@${WORKER_EXEC_DEADLINE}" '+%Y-%m-%d %H:%M:%S') ($(( WORKER_EXEC_DEADLINE - $2 ))s, WORKER_EXEC_DEADLINE)"
     fi
@@ -693,16 +707,52 @@ screen_watch_start() {
     SCREEN_WATCH_PID=$!
 }
 
-# $1 = exit code: a failure keeps the screenshots (plus one taken now) in /app/logs/falhas/<date>/
+# $1 = exit code, $2 = <date>: a failure keeps the screenshots (plus one taken now) in /app/logs/falhas/<date>/
 screen_watch_stop() {
     [ -n "$SCREEN_WATCH_PID" ] || return 0
     kill -TERM "$SCREEN_WATCH_PID" 2>/dev/null || true
     wait "$SCREEN_WATCH_PID" 2>/dev/null || true
     SCREEN_WATCH_PID=""
     if [ "$1" -ne 0 ]; then
-        python /app/worker_events.py screens keep --dir /app/tmp/telas --keep "${SCREENSHOT_KEEP}" || true
+        python /app/worker_events.py screens keep --dir /app/tmp/telas --keep "${SCREENSHOT_KEEP}" --stamp "${2:-}" || true
     fi
     rm -rf /app/tmp/telas
+}
+
+# PAGE_ON_FAIL=1 with a deadline that stops the script (loop, WORKER_DEADLINE_ENFORCE): the SIGTERM at the
+# deadline also closes the browser, so the page is read a few seconds before it.
+page_watch_start() {
+    [ -n "${WORKER_PAGE_FILE:-}" ] && [ -n "${WORKER_EXEC_DEADLINE:-}" ] || return 0
+    [ "${WORKER_LOOP}" = "1" ] || [ "${WORKER_DEADLINE_ENFORCE}" = "1" ] || return 0
+    local left=$(( WORKER_EXEC_DEADLINE - $(date +%s) )) lead=8
+    [ "$left" -ge 24 ] || lead=$(( left / 3 ))
+    [ "$left" -ge 3 ] || return 0
+    (
+        trap 'kill "$nap" 2>/dev/null; exit 0' TERM
+        sleep $(( left - lead )) &
+        nap=$!
+        wait "$nap"
+        exec python /app/page_summary.py deadline
+    ) >/dev/null 2>&1 &
+    PAGE_WATCH_PID=$!
+}
+
+page_watch_stop() {
+    [ -n "$PAGE_WATCH_PID" ] || return 0
+    kill -TERM "$PAGE_WATCH_PID" 2>/dev/null || true
+    wait "$PAGE_WATCH_PID" 2>/dev/null || true
+    PAGE_WATCH_PID=""
+}
+
+# PAGE_ON_FAIL=1: $1 = exit code, $2 = <date>. A failure keeps the page as text next to the screenshots;
+# browsers the script left open (timeout) are read here, before cleanup_iteration closes them.
+page_keep() {
+    page_watch_stop
+    [ -n "${WORKER_PAGE_FILE:-}" ] || return 0
+    if [ "$1" -ne 0 ]; then
+        timeout -k 1 20 python /app/page_summary.py keep --keep "${SCREENSHOT_KEEP}" --stamp "$2" || true
+    fi
+    rm -f "${WORKER_PAGE_FILE}" 2>/dev/null || true
 }
 
 finish_download() {
@@ -723,12 +773,14 @@ before_execution() {
     worker_status fase=executando "iteracao=$1" execucao.inicio=@now "execucao.id=${WORKER_RUN_ID:-}" "${prazo[@]}"
     worker_ping start
     screen_watch_start
+    page_watch_start
 }
 
 # After each run: $1 = exit code, $2 = start (epoch), $3 = "idle" when the script had nothing to do
 after_execution() {
     if [ -n "${_WORKER_RUN_DIR:-}" ]; then finish_download; fi
-    local rc="$1" duration=$(( $(date +%s) - $2 )) result
+    local rc="$1" duration=$(( $(date +%s) - $2 )) result stamp
+    stamp="$(date +%Y%m%d-%H%M%S)"
     case "$rc" in
         0) result=ok ;;
         124|137) result=tempo_esgotado ;;
@@ -736,17 +788,21 @@ after_execution() {
     esac
     [ "${3:-}" = "idle" ] && result=sem_trabalho
     if [ "$result" = "sem_trabalho" ]; then
+        page_keep 0 "$stamp"
         screen_watch_stop 0
         worker_ping end 0 idle
     else
-        screen_watch_stop "$rc"
+        page_keep "$rc" "$stamp"
+        screen_watch_stop "$rc" "$stamp"
         worker_ping end "$rc"
     fi
     # ultima.causa: the exit code in words (see worker_events.causa); ultima.retorno: WORKER_RESULT_FILE
     local retorno="~ultima.retorno"
     [ -f "${WORKER_RESULT_FILE}" ] && retorno="ultima.retorno=@json:${WORKER_RESULT_FILE}"
+    local pagina="~ultima.pagina"
+    [ -f "/app/logs/falhas/${stamp}/pagina.json" ] && pagina="ultima.pagina=/app/logs/falhas/${stamp}/pagina.json"
     worker_status "ultima.exit_code=${rc}" "ultima.resultado=${result}" "ultima.duracao_s=${duration}" \
-        "ultima.causa=@causa:${rc}${3:+:idle}" "$retorno" \
+        "ultima.causa=@causa:${rc}${3:+:idle}" "$retorno" "$pagina" \
         ultima.fim=@now "ultima.id=${WORKER_RUN_ID:-}" "+contadores.${result}" "~execucao"
 }
 
@@ -1173,6 +1229,10 @@ run_measured() {
                   -u SCRIPT_URL_FILE -u HELPER_URLS_FILE -u CHROME_PROFILE_URL_FILE -u _WORKER_RUN_DIR)
     elif [ -n "${_WORKER_RUN_DIR:-}" ]; then
         filtered=(env -u _WORKER_RUN_DIR)
+    fi
+    if [ -n "${WORKER_PAGE_FILE:-}" ]; then
+        [ "${#filtered[@]}" -gt 0 ] || filtered=(env)
+        filtered+=("PYTHONPATH=/app/hooks:${PYTHONPATH}")
     fi
     if [ "${RESOURCE_SUMMARY}" = "1" ] && [ -f /app/resource_usage.py ]; then
         "${filtered[@]}" python /app/resource_usage.py run --label "${label}" -- "$@"

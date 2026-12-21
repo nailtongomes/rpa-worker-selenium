@@ -21,6 +21,11 @@ Environment Variables:
   (/app/worker_env.py); "env_mode" preencher (default, only what is not set) or substituir. What only
   the startup or the loop uses (USE_*, WORKER_TIMEOUT, SCRIPT_URL...) is refused with 400. Values are
   never logged nor echoed back, and secrets among them are masked in the script's output.
+
+Result of each task: the 202 of POST /task brings "run_id" (the script's WORKER_RUN_ID);
+GET /task/<run_id> returns its state, exit code, cause, the script's return, last log lines, resources
+and, on failure, the exception and the page as text (/app/run_records.py, /app/page_summary.py). It is kept
+in /app/logs/runs, so it survives the restart after the task. GET /tasks lists the latest ones.
 """
 
 import os
@@ -35,6 +40,8 @@ import tempfile
 import uuid
 from datetime import datetime
 from flask import Flask, request, jsonify
+import page_summary
+import run_records
 import script_protection as protection
 from script_downloader import download_file, get_filename_from_url, mask_text, mask_url
 import worker_env
@@ -47,12 +54,14 @@ task_executing = False
 task_lock = threading.Lock()
 # The running script (for SIGTERM) and whether a stop was asked while it ran
 current_proc = None
+current_run_id = None
 stop_requested = threading.Event()
 
 # Configuration from environment variables
 TASK_SERVER_PORT = int(os.getenv("TASK_SERVER_PORT", "8080"))
 TASK_AUTH_TOKEN = os.getenv("TASK_AUTH_TOKEN", "")
 WORKER_TIMEOUT = int(os.getenv("WORKER_TIMEOUT", "3600"))
+PAGE_FILE = "/app/tmp/pagina.json"
 RESOURCE_USAGE = pathlib.Path(__file__).resolve().parent / "resource_usage.py"
 
 
@@ -84,6 +93,24 @@ def clear_result() -> None:
             os.remove(path)
         except OSError:
             pass
+
+
+def page_env(env):
+    """Environment of the script with the page-of-the-failure hook (PAGE_ON_FAIL=1, default)."""
+    current = os.environ if env is None else env
+    if current.get("PAGE_ON_FAIL", "1") != "1" or not current.get("WORKER_PAGE_FILE"):
+        return env
+    path = current.get("PYTHONPATH") or str(RESOURCE_USAGE.parent)
+    return {**current, "PYTHONPATH": f"{RESOURCE_USAGE.parent / 'hooks'}:{path}"}
+
+
+def failure_page():
+    """What page_summary kept (or the browsers still open); never breaks the task."""
+    try:
+        return page_summary.collect()
+    except Exception as exc:  # noqa: BLE001
+        print(f"{log_timestamp()} ⚠️  Page of the failure not kept: {type(exc).__name__}")
+        return None
 
 
 def handle_sigterm(signum, _frame):
@@ -194,7 +221,7 @@ def task_env(payload):
     return worker_env.task_environment(payload.get("env", {}), mode)
 
 
-def download_and_execute_script(script_url, script_name, task_payload=None, script_env=None):
+def download_and_execute_script(script_url, script_name, task_payload=None, script_env=None, run_id=None):
     """
     Download and execute the specified script.
     After execution completes, triggers container restart.
@@ -204,14 +231,31 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
         script_name: Name of the script file
         task_payload: Optional payload to pass to the script
         script_env: Optional environment of the script (the task's "env" applied)
+        run_id: Identification of the run (new one when missing)
     """
-    global task_executing, current_proc
+    global task_executing, current_proc, current_run_id
     run_dir = None
     destination = None
+    info = run_info(WORKER_TIMEOUT)
+    if run_id:
+        info["WORKER_RUN_ID"] = run_id
+    began = time.time()
+    url_secrets = [(script_url, mask_url(script_url))]
+    # What GET /task/<run_id> says if nothing below gets to replace it
+    outcome = {"exit_code": None, "causa": "erro_do_servidor", "secrets": worker_events.secret_values() + url_secrets}
+
+    def record_end():
+        run_records.finish(info["WORKER_RUN_ID"], started=began, ended=time.time(), **outcome)
+
     try:
-        info = run_info(WORKER_TIMEOUT)
         os.environ.update(info)
+        current_run_id = info["WORKER_RUN_ID"]
+        if not run_id:  # POST /task records it before answering
+            run_records.start(current_run_id, script_name, began, WORKER_TIMEOUT)
         clear_result()
+        if os.getenv("PAGE_ON_FAIL", "1") == "1":
+            os.environ["WORKER_PAGE_FILE"] = PAGE_FILE
+            page_summary.discard()
         print(f"{log_timestamp()} ⏳ Run {info['WORKER_RUN_ID']}: deadline in {WORKER_TIMEOUT}s (WORKER_EXEC_DEADLINE)")
         print(f"{log_timestamp()} ⬇️  Downloading script from: {mask_url(script_url)}")
         
@@ -228,11 +272,14 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
         if protection.mode() == "off" and not run_dir:
             if not download_file(script_url, str(destination)):
                 print(f"{log_timestamp()} ❌ Failed to download script")
+                outcome["causa"] = "download_falhou"
+                record_end()
                 return
             os.chmod(destination, 0o755)
         else:
             prepared = protection.prepare(script_url, destination, download_file, run_dir=run_dir)
             if not prepared:
+                outcome["causa"] = "download_falhou"
                 raise protection.ProtectionError("Script download failed")
             destination = pathlib.Path(prepared)
         print(f"{log_timestamp()} ✅ Script downloaded successfully: {destination}")
@@ -251,9 +298,10 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
         secrets = []
         if script_env is not None:
             # The run's WORKER_* and TASK_PAYLOAD_FILE were set above in os.environ
-            env = {**script_env, **{k: os.environ[k] for k in (*info, "SCRIPT_URL", "TASK_PAYLOAD_FILE")
-                                    if k in os.environ}}
+            env = {**script_env, **{k: os.environ[k] for k in (*info, "SCRIPT_URL", "TASK_PAYLOAD_FILE",
+                                                               "WORKER_PAGE_FILE") if k in os.environ}}
             secrets = worker_events.secret_values(env)
+            outcome["secrets"] = secrets + outcome["secrets"]
 
         if hide:
             if env is None:
@@ -261,6 +309,8 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
             for key in ("SCRIPT_URL", "HELPER_URLS", "CHROME_PROFILE_URL"):
                 env.pop(key, None)
                 env.pop(key + "_FILE", None)
+
+        env = page_env(env)
 
         # Execute the script with timeout
         # Own process group: on timeout the whole tree (script, browsers) is killed
@@ -275,6 +325,10 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
         current_proc = proc
         try:
             stdout, stderr = proc.communicate(timeout=WORKER_TIMEOUT)
+            stopped = stop_requested.is_set()
+            code = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+            outcome.update(exit_code=code, causa=worker_events.causa(code, stopped=stopped), stdout=stdout,
+                           stderr=stderr, page=failure_page() if code != 0 else None)
             if secrets:
                 stdout, stderr = worker_events.mask(stdout, secrets), worker_events.mask(stderr, secrets)
 
@@ -287,14 +341,19 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
                 print(stderr)
 
         except subprocess.TimeoutExpired:
+            page = failure_page()  # before the kill: the browser is still on the page
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
-            proc.communicate()
+            stdout, stderr = proc.communicate()
+            outcome.update(exit_code=124, causa=worker_events.causa(124), stdout=stdout, stderr=stderr, page=page)
             print(f"{log_timestamp()} ⏱️  Script timed out after {WORKER_TIMEOUT}s")
         
+        record_end()
+        page_summary.discard()
         protection.cleanup(run_dir, destination)
+        print(f"{log_timestamp()} 📋 Result: GET /task/{info['WORKER_RUN_ID']}")
         print(f"{log_timestamp()} 🔄 Triggering container restart...")
         
         # Wait a moment to ensure logs are flushed
@@ -308,7 +367,10 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
         # The exception (and its traceback) may repeat the whole URL: masked like every other log line
         print(f"{log_timestamp()} ❌ Error executing script: {mask_text(e, script_url)}")
         import traceback
-        print(mask_text(traceback.format_exc(), script_url), file=sys.stderr)
+        details = mask_text(traceback.format_exc(), script_url)
+        print(details, file=sys.stderr)
+        outcome.setdefault("stderr", details)
+        record_end()
         
         # Still trigger restart even on error to clear memory
         print(f"{log_timestamp()} 🔄 Triggering container restart after error...")
@@ -318,6 +380,7 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
     
     finally:
         current_proc = None
+        current_run_id = None
         with task_lock:
             task_executing = False
         if stop_requested.is_set():
@@ -332,8 +395,30 @@ def health():
         "status": "healthy",
         "mode": "standby",
         "task_executing": task_executing,
+        "run_id": current_run_id,
         "timestamp": datetime.now().isoformat()
     }), 200
+
+
+@app.route('/task/<run_id>', methods=['GET'])
+def task_result(run_id):
+    """State and result of a task (see run_records.py). 404: unknown, or older than the ones kept."""
+    auth_valid, auth_error = validate_auth()
+    if not auth_valid:
+        return jsonify({"error": auth_error}), 401
+    record = run_records.read(run_id)
+    if record is None:
+        return jsonify({"error": "Unknown run_id"}), 404
+    return jsonify(record), 200
+
+
+@app.route('/tasks', methods=['GET'])
+def task_list():
+    """Latest tasks, newest first (without log and pages)."""
+    auth_valid, auth_error = validate_auth()
+    if not auth_valid:
+        return jsonify({"error": auth_error}), 401
+    return jsonify({"tasks": run_records.recent()}), 200
 
 
 @app.route('/task', methods=['POST'])
@@ -369,7 +454,8 @@ def receive_task():
             print(f"{log_timestamp()} ⚠️  Task already executing")
             return jsonify({
                 "error": "Another task is already executing",
-                "status": "conflict"
+                "status": "conflict",
+                "run_id": current_run_id
             }), 409
         
         # Mark as executing
@@ -408,9 +494,11 @@ def receive_task():
 
         # Start execution in a background thread
         # This allows us to return immediately while the script executes
+        run_id = str(uuid.uuid4())
+        run_records.start(run_id, script_name, time.time(), WORKER_TIMEOUT)
         execution_thread = threading.Thread(
             target=download_and_execute_script,
-            args=(script_url, script_name, task_payload, script_env),
+            args=(script_url, script_name, task_payload, script_env, run_id),
             daemon=True
         )
         execution_thread.start()
@@ -418,6 +506,8 @@ def receive_task():
         return jsonify({
             "status": "accepted",
             "message": "Task accepted and execution started",
+            "run_id": run_id,
+            "status_url": f"/task/{run_id}",
             "script_url": script_url,
             "script_name": script_name
         }), 202
@@ -434,6 +524,7 @@ def receive_task():
 def main():
     """Start the Flask server."""
     signal.signal(signal.SIGTERM, handle_sigterm)
+    run_records.mark_interrupted()
     print(f"{log_timestamp()} 🚀 Starting Task Server in standby mode...")
     print(f"{log_timestamp()} 🌐 Listening on 0.0.0.0:{TASK_SERVER_PORT}")
     

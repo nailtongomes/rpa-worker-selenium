@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="pt-BR">
+<head><meta charset="utf-8"><title>Consulta de teste</title>
+<style>#aviso-cookies{position:fixed;left:0;right:0;bottom:0;height:120px;background:#eee}
+#rodape{position:fixed;bottom:20px;left:20px}</style></head>
+<body>
+<h1>Consulta processual</h1>
+<div class="alert alert-danger">Sessão expirada. Entre novamente.</div>
+<form>
+  <label for="usuario">CPF</label><input id="usuario" name="username" value="valor-digitado-1">
+  <label for="senha">Senha</label><input id="senha" type="password" value="valor-digitado-2">
+  <input id="fPP:numeroProcesso:numero" name="fPP:numeroProcesso:numero" placeholder="Número do processo">
+  <select name="orgao"><option>1ª Vara</option><option>2ª Vara</option></select>
+  <button type="submit" id="entrar" disabled>Entrar</button>
+  <button type="button" id="escondido" style="display:none">Oculto</button>
+</form>
+<button id="rodape">Pesquisar</button>
+<div id="aviso-cookies">Este site usa cookies</div>
+<a href="/lista?token=abc123">Lista de processos</a>
+<div id="host"></div>
+<iframe id="ngFrame" srcdoc="<p>Dentro do quadro</p><button id='assinar'>Assinar</button>"></iframe>
+<script>
+document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = '<button id="no-shadow">Botão do shadow</button>';
+console.error('falha ao carregar a pauta');
+fetch('/nao-existe.json?chave=xyz');
+</script>
+</body></html>

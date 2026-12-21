@@ -468,7 +468,7 @@ def cmd_screens_keep(args) -> int:
     if not saved:
         say("⚠️  SCREENSHOT_ON_FAIL: não foi possível capturar a tela")
         return 0
-    dest = Path(args.to) / time.strftime("%Y%m%d-%H%M%S")
+    dest = Path(args.to) / (args.stamp or time.strftime("%Y%m%d-%H%M%S"))
     dest.mkdir(parents=True, exist_ok=True)
     for frame in saved:
         shutil.move(str(frame), dest / frame.name)
@@ -516,7 +516,8 @@ def failure_screens(started_at: float) -> list:
     if not FAILURES_DIR.is_dir():
         return []
     dirs = sorted(p for p in FAILURES_DIR.iterdir() if p.is_dir() and p.stat().st_mtime >= started_at)
-    return frames(dirs[-1]) if dirs else []
+    # a pasta pode ter só o pagina.json (PAGE_ON_FAIL), que nunca vai no POST
+    return next((found for found in map(frames, reversed(dirs)) if found), [])
 
 
 def int_env(name: str, default: int, minimum: int = 1) -> int:
@@ -649,6 +650,7 @@ def main(argv=None) -> int:
     p.add_argument("--display", default=os.getenv("DISPLAY", ":99"))
     p.add_argument("--interval", type=float, default=10)
     p.add_argument("--keep", type=int, default=20)
+    p.add_argument("--stamp", default="", help="nome da pasta da falha (padrão: a hora)")
     p.set_defaults(func=lambda a: cmd_screens_watch(a) if a.action == "watch" else cmd_screens_keep(a))
 
     p = sub.add_parser("post", help="envia o log no fim do container (LOG_POST_URL)")

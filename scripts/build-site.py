@@ -5,6 +5,7 @@ Copia ``site/`` para ``--out`` e preenche o bloco "versão atual" das páginas:
 
 - versões do Chrome, Firefox, GeckoDriver e SeleniumBase: os ``ARG`` do ``Dockerfile.trixie`` (o que a
   ``:latest`` publicada a partir da ``main`` usa);
+- ``llms.txt``: cópia de ``image/app/GUIA_SCRIPTS.md`` (guia curto para quem escreve scripts);
 - release, data e digest da ``:latest``: o último GitHub Release (API do GitHub; ``GITHUB_TOKEN`` opcional)
   ou ``--release-json`` (arquivo com a resposta da API, para testes e uso offline).
 
@@ -94,6 +95,8 @@ def build(out: Path, release: dict | None, site: Path = ROOT / "site", dockerfil
     for page in PAGES:
         target = out / page
         target.write_text(render(target.read_text(encoding="utf-8"), values), encoding="utf-8")
+    # O guia curto de scripts, para agentes de IA (https://llmstxt.org)
+    shutil.copyfile(ROOT / "image" / "app" / "GUIA_SCRIPTS.md", out / "llms.txt")
     (out / ".nojekyll").write_text("", encoding="utf-8")  # publica como está, sem Jekyll
     return values
 

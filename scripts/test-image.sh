@@ -138,6 +138,68 @@ scenario_downloads_incognito() {
         "$IMAGE" bash -c "sleep 5 && $PYTEST --junitxml=/results/junit-downloads.xml /repo/tests/image/test_downloads.py"
 }
 
+scenario_page_summary() {
+    # Página da falha em texto: Chrome, UC, SeleniumBase e Firefox, seletores, iframe/shadow, alerta aberto,
+    # página travada, script que não fecha o browser. Exit code e saída do script não mudam.
+    run_in_image -e USE_XVFB=1 -e USE_OPENBOX=1 \
+        "$IMAGE" bash -c "sleep 4 && $PYTEST --junitxml=/results/junit-page.xml /repo/tests/image/test_page_summary.py"
+}
+
+scenario_try_script() {
+    # scripts/try-script.py: um script que falha, um preso até o prazo, um com PAGE_ON_FAIL=0 e um que termina
+    # bem, ao mesmo tempo. Confere o JSON de cada um e, com ele, a página da falha na execução única.
+    local job="$REPO/tests/image/fixtures/job_pagina.py" out="$RESULTS/try" args=() arg pids=() ok=0
+    for arg in "${EXTRA_ARGS[@]}"; do args+=("--docker-arg=$arg"); done
+    mkdir -p "$out"
+    try_job() {  # <nome> [opções]
+        local name="$1"; shift
+        python3 "$REPO/scripts/try-script.py" "$job" --image "$IMAGE" --out "$out/$name" "${args[@]}" "$@" \
+            > "$out/$name.json" 2> "$RESULTS/logs/try-$name.log"
+        echo "$?" > "$out/$name.rc"
+    }
+    try_job seletor & pids+=($!)
+    try_job preso --env MODO=preso --timeout 40 & pids+=($!)
+    try_job desligado --env PAGE_ON_FAIL=0 & pids+=($!)
+    try_job ok --env MODO=ok & pids+=($!)
+    wait "${pids[@]}"
+    python3 - "$out" <<'PY' || ok=1
+import json, sys
+from pathlib import Path
+out, bad = Path(sys.argv[1]), []
+def check(name, what, cond):
+    print(("✅" if cond else "❌"), f"{name}: {what}")
+    bad.extend([] if cond else [f"{name}: {what}"])
+r, rc = {}, {}
+for name in ("seletor", "preso", "desligado", "ok"):
+    rc[name] = (out / f"{name}.rc").read_text().strip()
+    try:
+        r[name] = json.loads((out / f"{name}.json").read_text())
+    except ValueError:
+        r[name] = {}
+        check(name, "devolve um JSON", False)
+def elements(name):
+    return {e["seletor"] for p in r[name].get("paginas", []) for e in p["elementos"]}
+wanted = {"#numero", "#pesquisar"}
+s = r["seletor"]
+check("seletor", "exit 1, causa falha", rc["seletor"] == "1" and s.get("causa") == "falha")
+check("seletor", "erro com a linha do script", (s.get("erro") or {}).get("tipo") == "NoSuchElementException"
+      and s["erro"].get("arquivo", "").endswith("/job_pagina.py") and s["erro"].get("linha", 0) > 0)
+check("seletor", "página com os seletores", wanted <= elements("seletor"))
+check("seletor", "valor digitado fica fora", "valor-digitado" not in (out / "seletor.json").read_text())
+check("seletor", "retorno, log, recursos e telas", s.get("retorno") == {"modo": "seletor"} and "JOB-PAGINA" in s["log"]
+      and "cpu" in s.get("recursos", {}) and s.get("telas"))
+check("preso", "exit 124, causa tempo_esgotado", rc["preso"] == "124" and r["preso"].get("causa") == "tempo_esgotado")
+check("preso", "página lida antes do prazo", wanted <= elements("preso"))
+check("desligado", "PAGE_ON_FAIL=0: mesmo exit, sem página", rc["desligado"] == "1" and r["desligado"].get("causa") == "falha"
+      and "paginas" not in r["desligado"] and not list((out / "desligado").glob("logs/falhas/*/pagina.json")))
+check("ok", "exit 0, sem página nem pasta de falha", rc["ok"] == "0" and r["ok"].get("ok") is True
+      and "paginas" not in r["ok"] and not list((out / "ok").glob("logs/falhas/*")))
+sys.exit(1 if bad else 0)
+PY
+    [ "$ok" -eq 0 ] || tail -n 25 "$RESULTS"/logs/try-*.log
+    return "$ok"
+}
+
 scenario_recipe_shutup_and_run() {
     # recipes/shutup-and-run/teste-a1.json como o shutup-and-run roda num PC compartilhado:
     # 1 CPU, 2 GB sem swap, --init, pids 4096, sem portas, certificado repassado (somente
@@ -960,6 +1022,43 @@ scenario_standby() {
     return "$ok"
 }
 
+standby_results() {
+    # O container saiu depois da 1ª tarefa e sobe de novo: GET /task/<run_id> ainda responde. A 2ª tarefa falha
+    # numa página: o resultado traz o erro, a página e o exit code (e o servidor continua saindo com 0).
+    local name="$1" run_id="" result
+    api() { docker exec "$name" curl -s -H 'Authorization: Bearer test-token' -H 'Content-Type: application/json' "$@" 2>/dev/null; }
+    up() {
+        docker start "$name" >/dev/null
+        for _ in $(seq 1 30); do api http://127.0.0.1:8080/health | grep -q healthy && return 0; sleep 1; done
+        return 1
+    }
+    field() { python3 -c 'import json, sys; print(json.load(sys.stdin).get(sys.argv[1]))' "$1"; }
+    up || { echo "o servidor não voltou depois do restart"; return 1; }
+    result="$(api http://127.0.0.1:8080/tasks)"
+    echo "$result" | python3 -c 'import json, sys; t = json.load(sys.stdin)["tasks"]
+sys.exit(0 if len(t) == 1 and (t[0]["estado"], t[0]["exit_code"], t[0]["causa"]) == ("concluido", 0, "ok") else 1)' \
+        || { echo "resultado da 1ª tarefa errado: $result"; return 1; }
+    [ "$(docker exec "$name" curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/tasks)" = "401" ] \
+        || { echo "/tasks devia exigir o token"; return 1; }
+    run_id="$(api -X POST -d '{"script_url": "https://127.0.0.1:8443/job_pagina.py", "script_name": "job_pagina.py"}' \
+        http://127.0.0.1:8080/task | field run_id)"
+    api "http://127.0.0.1:8080/task/$run_id" | grep -q '"estado":"executando"' \
+        || { echo "a tarefa recém-aceita devia estar executando (run_id=$run_id)"; return 1; }
+    timeout 90 docker wait "$name" >/dev/null || { echo "a 2ª tarefa não terminou"; return 1; }
+    [ "$(docker inspect -f '{{.State.ExitCode}}' "$name")" = "0" ] || { echo "o servidor devia sair com 0"; return 1; }
+    up || { echo "o servidor não voltou depois da 2ª tarefa"; return 1; }
+    api "http://127.0.0.1:8080/task/$run_id" > "$RESULTS/standby-resultado.json"
+    python3 - "$RESULTS/standby-resultado.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1], encoding="utf-8"))
+seen = {e["seletor"] for p in r.get("paginas", []) for e in p["elementos"]}
+ok = (r["estado"], r["exit_code"], r["causa"]) == ("concluido", 1, "falha") and r["retorno"] == {"modo": "seletor"} \
+    and r["erro"]["tipo"] == "NoSuchElementException" and {"#numero", "#pesquisar"} <= seen and "JOB-PAGINA" in r["log"]
+print("✅ resultado da 2ª tarefa (erro, página, retorno) depois do restart" if ok else f"❌ resultado incompleto: {r}")
+sys.exit(0 if ok else 1)
+PY
+}
+
 scenario_standby_task_restarts() {
     # WORKER_MODE=standby: uma tarefa por container. Depois de rodar o script (servido por HTTPS local, que o
     # /task exige), o servidor sai sozinho para a política de restart subir um container limpo.
@@ -988,6 +1087,7 @@ sleep 1; exec /app/entrypoint.sh "$@"'
         sleep 1
     done
     docker logs "$name" > "$log" 2>&1
+    standby_results "$name" || ok=1
     docker rm -f "$name" >/dev/null 2>&1
     grep -E "JOB-DEADLINE|Script completed|Triggering container restart|Script failed" "$log"
     echo "estado do container: ${state}"
@@ -1009,6 +1109,8 @@ SCENARIOS=(
     "certificado A1 (ICP de teste, .p7s, PAdES, Java, browsers com mTLS):scenario_a1_certificate"
     "compatibilidade dos scripts (PyPDF2, pandas, PyMuPDF, PyJWT, cryptography, requests... e tests/image/compat):scenario_python_compat"
     "downloads no modo anônimo (uc+incognito - o problema continua e o contorno funciona):scenario_downloads_incognito"
+    "página da falha em texto (page_summary.py) - Chrome, UC, SeleniumBase, Firefox, alerta e página travada:scenario_page_summary"
+    "try-script.py - falha, prazo, PAGE_ON_FAIL=0 e sucesso num JSON:scenario_try_script"
     "receita shutup-and-run (teste-a1.json com 1 CPU, 2 GB e certificado repassado):scenario_recipe_shutup_and_run"
     "relay de saída (EGRESS_PROXY_URL - todo o tráfego, DNS, WebRTC, A1):scenario_egress_relay"
     "relay de saída - proxy HTTP e falhas (relay fora do ar, senha errada):scenario_egress_failures"
@@ -1036,7 +1138,7 @@ SCENARIOS=(
     "estabilidade do browser - 3 containers simultâneos (sem e com PJeOffice, sessão de 120 s, 2 GB e 1 CPU):scenario_stability_concurrent"
     "comando direto (passthrough):scenario_passthrough_command"
     "modo standby (HTTP):scenario_standby"
-    "modo standby - tarefa roda e o container sai para reiniciar limpo:scenario_standby_task_restarts"
+    "modo standby - tarefa roda, o container sai para reiniciar limpo e GET /task/<run_id> traz o resultado:scenario_standby_task_restarts"
 )
 
 for entry in "${SCENARIOS[@]}"; do
