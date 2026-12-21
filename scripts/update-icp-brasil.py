@@ -28,6 +28,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -54,10 +56,24 @@ OUT_DIR = Path(__file__).resolve().parent.parent / "image" / "icp-brasil"
 PEM_RE = re.compile(rb"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", re.S)
 
 
-def fetch(url: str) -> bytes:
+def fetch(url: str, tries: int = 4, wait: float = 5) -> bytes:
+    """Baixa do ITI; 5xx, 429 e queda de conexão (o site oscila) tentam de novo antes de falhar."""
     req = urllib.request.Request(url, headers={"User-Agent": "rpa-worker-selenium/update-icp-brasil"})
-    with urllib.request.urlopen(req, timeout=60) as resp:  # noqa: S310 - URL fixa do ITI
-        return resp.read()
+    for attempt in range(1, tries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:  # noqa: S310 - URL fixa do ITI
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if attempt == tries or (exc.code < 500 and exc.code != 429):
+                raise
+            reason = f"HTTP {exc.code}"
+        except OSError as exc:  # URLError, timeout, conexão cortada
+            if attempt == tries:
+                raise
+            reason = str(exc)
+        print(f"ITI: {reason}; tentativa {attempt + 1} de {tries}...", file=sys.stderr)
+        time.sleep(wait * attempt)
+    raise AssertionError("inalcançável")
 
 
 def to_der(data: bytes) -> bytes:
