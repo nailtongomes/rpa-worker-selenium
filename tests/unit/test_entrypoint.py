@@ -74,6 +74,7 @@ def test_entrypoint_shellcheck_errors():
         ("SCREENSHOT_ON_FAIL", "0"),
         ("SCREENSHOT_INTERVAL", "10"),
         ("SCREENSHOT_KEEP", "20"),
+        ("PAGE_ON_FAIL", "1"),  # ligado por padrão (decisão do mantenedor): só grava arquivo local
         ("WORKER_IDLE_EXIT_CODE", ""),
         ("WORKER_IDLE_MAX_DELAY", "1800"),
         ("WORKER_STATUS", "0"),
@@ -580,7 +581,8 @@ def test_on_exit_does_nothing_without_options(tmp_path):
 ])
 def test_after_execution_reports_result(tmp_path, rc, idle, ping_code, counter):
     result = _run_function(
-        tmp_path, ["ping_enabled", "worker_status", "worker_ping", "screen_watch_stop", "after_execution"],
+        tmp_path, ["ping_enabled", "worker_status", "worker_ping", "screen_watch_stop", "page_watch_stop",
+                   "page_keep", "after_execution"],
         f"SCREEN_WATCH_PID=''; after_execution {rc} $(date +%s) '{idle}'",
         env={"PING_URL": "http://hc/abc", "WORKER_STATUS": "1"}, prelude=_FAKE_PYTHON)
     assert f"ping end --exit-code {ping_code}" in result.stdout, result.stdout
@@ -920,7 +922,8 @@ def test_after_execution_reports_causa_and_result(tmp_path, idle, causa, ping, w
     if with_result:
         result_file.write_text('{"processos": 1}')
     result = _run_function(
-        tmp_path, ["ping_enabled", "worker_status", "worker_ping", "screen_watch_stop", "after_execution"],
+        tmp_path, ["ping_enabled", "worker_status", "worker_ping", "screen_watch_stop", "page_watch_stop",
+                   "page_keep", "after_execution"],
         f"SCREEN_WATCH_PID=''; after_execution {rc} $(date +%s) '{idle}'",
         env={"PING_URL": "http://hc/abc", "WORKER_STATUS": "1", "WORKER_RESULT_FILE": str(result_file)},
         prelude=_FAKE_PYTHON)
@@ -1067,3 +1070,55 @@ for env in (os.environ, dict(line.split('=', 1) for line in subprocess.check_out
 done'''
     result = _run_function(tmp_path, ["run_measured"], call, {**urls, "LOTE": "42", "SCRIPT_HIDE_URLS": hide})
     assert result.returncode == 0, result.stderr
+
+
+# --- página da falha (PAGE_ON_FAIL) -------------------------------------------------------------------
+
+@pytest.mark.parametrize("rc, idle, page_file, kept", [
+    ("3", "", "p.json", True), ("124", "", "p.json", True), ("0", "", "p.json", False),
+    ("75", "idle", "p.json", False), ("3", "", "", False)])
+def test_page_is_kept_only_when_the_script_fails(tmp_path, rc, idle, page_file, kept):
+    page = tmp_path / page_file if page_file else None
+    if page:
+        page.write_text("{}")
+    result = _run_function(
+        tmp_path, ["ping_enabled", "worker_status", "worker_ping", "screen_watch_stop", "page_watch_stop",
+                   "page_keep", "after_execution"],
+        f"SCREEN_WATCH_PID=''; PAGE_WATCH_PID=''; after_execution {rc} $(date +%s) '{idle}'; echo FIM $?",
+        env={"WORKER_PAGE_FILE": str(page or ""), "SCREENSHOT_KEEP": "7"}, prelude=_FAKE_PYTHON)
+    assert ("page_summary.py keep --keep 7 --stamp 2" in result.stdout) is kept, result.stdout + result.stderr
+    assert "FIM 0" in result.stdout and not (page and page.exists())
+
+
+@pytest.mark.parametrize("page_file, script, expected", [
+    ("/x/p.json", "echo PP=$PYTHONPATH; exit 7", "PP=/app/hooks:/app"), ("", "echo PP=$PYTHONPATH; exit 7", "PP=/app")])
+def test_hook_reaches_only_the_script(tmp_path, page_file, script, expected):
+    result = _run_function(tmp_path, ["run_measured"], f"run_measured x bash -c '{script}'; echo RC=$? FORA=$PYTHONPATH",
+                           env={"RESOURCE_SUMMARY": "0", "WORKER_PAGE_FILE": page_file, "PYTHONPATH": "/app"})
+    assert result.stdout.split() == [expected, "RC=7", "FORA=/app"], result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("deadline, loop, enforce, started", [
+    (4, "0", "1", True), (4, "1", "0", True), (4, "0", "0", False), (None, "1", "1", False), (1, "1", "1", False)])
+def test_page_is_read_before_an_enforced_deadline(tmp_path, deadline, loop, enforce, started):
+    """O SIGTERM do prazo fecha o browser junto: a leitura vem antes."""
+    fake = tmp_path / "python"
+    fake.write_text(f"#!/bin/bash\necho \"$*\" >> {tmp_path}/chamadas\n")
+    fake.chmod(0o755)
+    end = f"$(( $(date +%s) + {deadline} ))" if deadline else ""
+    _run_function(tmp_path, ["page_watch_start", "page_watch_stop"],
+                  f"export PATH={tmp_path}:$PATH WORKER_EXEC_DEADLINE={end}; PAGE_WATCH_PID=''; page_watch_start; "
+                  "[ -z \"$PAGE_WATCH_PID\" ] || sleep 3.6; page_watch_stop",
+                  env={"WORKER_PAGE_FILE": "/x/p.json", "WORKER_LOOP": loop, "WORKER_DEADLINE_ENFORCE": enforce})
+    calls = tmp_path / "chamadas"
+    assert calls.exists() is started
+    if started:
+        assert calls.read_text().strip() == "/app/page_summary.py deadline"
+
+
+@pytest.mark.parametrize("on, expected", [("1", "/app/tmp/pagina.json"), ("0", "nada")])
+def test_export_run_info_sets_the_page_file(tmp_path, on, expected):
+    result = _run_function(tmp_path, ["new_run_id", "export_run_info"],
+                           'export_run_info 1 100 ""; echo "${WORKER_PAGE_FILE:-nada}"',
+                           env={"PAGE_ON_FAIL": on, "WORKER_RESULT_FILE": str(tmp_path / "r"), "WORKER_PAGE_FILE": "/velho"})
+    assert result.stdout.strip() == expected, result.stderr

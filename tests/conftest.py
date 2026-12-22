@@ -8,6 +8,7 @@ Layout:
 
 import os
 import pathlib
+import sys
 
 import pytest
 
@@ -41,6 +42,14 @@ def entrypoint_text() -> str:
 def _isolated_cache_dir(tmp_path, monkeypatch):
     """smoke_test.py cria CACHE_DIR no import; nunca deixe isso cair em /data."""
     monkeypatch.setenv("CACHE_DIR", str(tmp_path / "cache"))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_runs_dir(tmp_path, monkeypatch):
+    """Resultados do standby (run_records.py) longe de /app/logs, aqui e nos processos filhos."""
+    monkeypatch.setenv("WORKER_RUNS_DIR", str(tmp_path / "runs"))
+    if "run_records" in sys.modules:
+        monkeypatch.setattr(sys.modules["run_records"], "RUNS_DIR", tmp_path / "runs")
 
 
 def pytest_terminal_summary(terminalreporter):

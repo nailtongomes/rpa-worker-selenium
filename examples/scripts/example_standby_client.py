@@ -88,6 +88,28 @@ class StandbyWorkerClient:
             return None
 
 
+    def wait_result(self, run_id: str, timeout: int = 3600, interval: int = 5):
+        """
+        Wait for the end of a task and return its result (exit_code, causa, retorno, log...).
+
+        The server exits after each task and the container restarts: a refused connection is normal.
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                response = requests.get(f'{self.base_url}/task/{run_id}', headers=self.headers, timeout=10)
+                if response.status_code in (401, 404):
+                    print(f"❌ {response.json().get('error')}")
+                    return None
+                if response.ok and response.json().get('estado') != 'executando':
+                    return response.json()
+            except requests.exceptions.RequestException:
+                pass
+            time.sleep(interval)
+        print("⏱️  No result in time")
+        return None
+
+
 def example_usage():
     """Example usage of the standby worker client."""
     
@@ -113,18 +135,21 @@ def example_usage():
     # 2. Send a simple task
     print("2. Sending a simple task...")
     result = client.send_task(
-        script_url="https://raw.githubusercontent.com/nailtongomes/rpa-worker-selenium/main/smoke_test.py",
+        script_url="https://raw.githubusercontent.com/nailtongomes/rpa-worker-selenium/main/image/app/smoke_test.py",
         script_name="smoke_test.py"
     )
     
     if result:
-        print(f"   Task ID: {result.get('script_name')}")
+        print(f"   Run ID: {result.get('run_id')}")
         print(f"   Status: {result.get('status')}")
     print()
     
-    # Wait for task to complete (container will restart)
-    print("3. Waiting for container to restart (takes ~5-10 seconds)...")
-    time.sleep(10)
+    # Wait for the result (the container restarts after the task)
+    print("3. Waiting for the result...")
+    if result:
+        done = client.wait_result(result['run_id'], timeout=300)
+        if done:
+            print(f"   {done['estado']}: exit code {done.get('exit_code')} ({done.get('causa')})")
     
     # 4. Check health again (should be ready for new tasks)
     print("4. Checking worker health after restart...")

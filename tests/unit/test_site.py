@@ -114,7 +114,9 @@ def test_links_point_to_files_that_exist(page):
         elif link.startswith("http"):
             assert link.startswith(REPO_URL), f"{page}: link externo inesperado {link}"
         elif not link.startswith(("#", "{{")):  # {{RELEASE_URL}}: preenchido no build
-            assert (base / link.split("#")[0]).resolve().exists(), f"{page}: {link}"
+            target = (base / link.split("#")[0]).resolve()
+            # llms.txt é gerado no build (test_llms_txt_is_the_script_guide)
+            assert target.exists() or target == SITE / "llms.txt", f"{page}: {link}"
 
 
 @pytest.mark.parametrize("page", build_site.PAGES)
@@ -151,3 +153,10 @@ def test_pages_workflow():
 
 def test_build_site_is_executable():
     assert (ROOT / "scripts" / "build-site.py").stat().st_mode & 0o111
+
+
+def test_llms_txt_is_the_script_guide(built):
+    out, _ = built
+    guide = (ROOT / "image" / "app" / "GUIA_SCRIPTS.md").read_text(encoding="utf-8")
+    assert (out / "llms.txt").read_text(encoding="utf-8") == guide
+    assert "image/app/GUIA_SCRIPTS.md" in PAGES_WORKFLOW.read_text(encoding="utf-8")

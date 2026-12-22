@@ -505,3 +505,65 @@ def test_cleanup_after_standby_failure(tmp_path, script, expected):
                             env=dict(os.environ, SCRIPT_CLEANUP="1", WORKER_TIMEOUT="1", RESOURCE_SUMMARY="0"))
     assert result.returncode == 0 and expected in result.stdout, result
     assert not Path("/tmp", name).exists()
+
+
+# --- resultado da tarefa: run_id, GET /task/<run_id>, GET /tasks -----------------------------------------
+
+@patch('task_server.threading.Thread')
+def test_accepted_task_can_be_read_right_away(mock_thread, client):
+    body = {"script_url": "https://x/a.py", "script_name": "a.py"}
+    with patch('task_server.TASK_AUTH_TOKEN', ''), patch('task_server.task_executing', False):
+        accepted = client.post('/task', json=body).get_json()
+        result = client.get(accepted["status_url"])
+        listed = client.get('/tasks').get_json()["tasks"]
+    assert mock_thread.call_args.kwargs["args"][-1] == accepted["run_id"]
+    assert result.status_code == 200 and result.get_json()["estado"] == "executando"
+    assert [t["run_id"] for t in listed] == [accepted["run_id"]]
+
+
+def test_task_result_needs_the_token_and_a_known_id(client):
+    path = "/task/00000000-0000-4000-8000-000000000000"
+    with patch('task_server.TASK_AUTH_TOKEN', 'segredo'):
+        assert client.get(path).status_code == 401 and client.get('/tasks').status_code == 401
+        headers = {"Authorization": "Bearer segredo"}
+        assert client.get(path, headers=headers).status_code == 404
+        assert client.get("/task/..%2F..%2Fetc%2Fpasswd", headers=headers).status_code == 404
+
+
+@pytest.mark.parametrize("script, timeout, expected", [
+    ("print('FEITO')", "20", {"exit_code": 0, "causa": "ok", "log": "FEITO"}),
+    ("print('ANTES'); raise ValueError('ruim')", "20", {"exit_code": 1, "causa": "falha", "log": "ANTES"}),
+    ("import time; print('PRESO', flush=True); time.sleep(30)", "1",
+     {"exit_code": 124, "causa": "tempo_esgotado", "log": "PRESO"}),
+])
+def test_result_is_on_disk_when_the_server_exits(tmp_path, script, timeout, expected):
+    import pathlib
+    app_dir = str(pathlib.Path(task_server.__file__).resolve().parent)
+    name = f"registro_{tmp_path.name}.py"
+    child = _SERVER_AFTER_TASK.format(app=app_dir, script=script, name=name)
+    page_file = tmp_path / "pagina.json"
+    child = child.replace("task_server.download_file = fake_download",
+                          f"task_server.download_file = fake_download; task_server.PAGE_FILE = {str(page_file)!r}")
+    try:
+        result = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=25,
+                                env={**os.environ, "RESOURCE_SUMMARY": "0", "WORKER_TIMEOUT": timeout})
+    finally:
+        pathlib.Path("/tmp", name).unlink(missing_ok=True)
+    assert result.returncode == 0, result.stdout + result.stderr  # o servidor sai com 0 como sempre
+    record = json.loads(next((tmp_path / "runs").glob("*.json")).read_text())
+    assert {k: record[k] for k in expected} == expected and record["estado"] == "concluido"
+    assert f"GET /task/{record['run_id']}" in result.stdout and not page_file.exists()
+    if expected["causa"] == "falha":
+        assert record["erro"]["tipo"] == "ValueError" and record["erro"]["linha"] == 1
+        assert "ValueError: ruim" in record["stderr"]
+
+
+def test_failed_download_is_recorded(monkeypatch, tmp_path):
+    monkeypatch.setattr(task_server, "download_file", lambda url, destination: False)
+    monkeypatch.setattr(task_server, "PAGE_FILE", str(tmp_path / "p.json"))
+    monkeypatch.setenv("SCRIPT_PROTECTION", "off")
+    for name in ("WORKER_PAGE_FILE", "WORKER_RUN_ID", "SCRIPT_URL"):
+        monkeypatch.delenv(name, raising=False)
+    task_server.download_and_execute_script("https://x/tok-secreto-9/a.py", "a.py")
+    text = next((tmp_path / "runs").glob("*.json")).read_text()
+    assert json.loads(text)["causa"] == "download_falhou" and "tok-secreto-9" not in text

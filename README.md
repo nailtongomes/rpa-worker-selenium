@@ -65,6 +65,21 @@ docker run --rm --shm-size=2g \
   ghcr.io/nailtongomes/rpa-worker-selenium:latest
 ```
 
+### Testar um script e receber um JSON (`scripts/try-script.py`)
+
+```bash
+scripts/try-script.py meu.py --env CLIENTE=12 --timeout 300
+```
+
+Roda o script na imagem local pelo mesmo caminho da produção e imprime **um JSON** no stdout (o log vai para o stderr):
+`ok`, `exit_code`, `causa`, `erro` (com a linha do script), `paginas` (a [página da falha](#página-da-falha-em-texto-page_on_fail)),
+`retorno`, `log`, `recursos` e `telas`. Só precisa do Docker, e o exit code é o do script. Serve para você e para um agente
+de IA corrigir um script sozinho: o que ele precisa saber cabe no [guia de scripts](image/app/GUIA_SCRIPTS.md).
+
+- `--helper util.py`, `--pfx a1.pfx --password-file senha.txt`, `--image rpa-worker:local`, `--out pasta`.
+- `--env NOME` (sem valor) usa o valor do seu ambiente: melhor para segredos. Os valores não vão para a linha de
+  comando do Docker.
+
 ### Worker em loop (produção)
 
 ```bash
@@ -126,6 +141,18 @@ Uma tarefa por container: depois de rodar o script (com sucesso, falha ou timeou
 (`1` se o próprio worker falhar no meio da tarefa) e a política de restart (`restart: always`, como no compose de
 exemplo) sobe um container limpo para a próxima. Se o download do script falhar, o script não roda e o servidor
 continua esperando outra tarefa.
+
+O `202` traz um `run_id`, e o resultado fica disponível depois que o container reinicia (`/app/logs/runs`, as últimas 50):
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/task/<run_id>   # GET /tasks lista as últimas
+```
+
+- `estado`: `executando`, `concluido` ou `interrompido` (o container caiu no meio).
+- No fim: `exit_code`, `causa`, `duracao_s`, `retorno`, as últimas linhas (`log`, `stderr`), `recursos` e, na falha,
+  `erro` e `paginas` ([página da falha](#página-da-falha-em-texto-page_on_fail)).
+- O servidor sai depois de cada tarefa: durante o restart a conexão é recusada por alguns segundos. Se o container é
+  **recriado** (não só reiniciado), monte um volume em `/app/logs` para não perder os resultados.
 
 A tarefa pode trazer variáveis só para aquele script, com as mesmas regras do [JSON de variáveis](#variáveis-por-json-worker_env_json-worker_env_file-worker_env_url):
 
@@ -517,6 +544,33 @@ certo, as telas são apagadas.
   use `SB(uc=True, headed=True)` ou `Driver(uc=True)` (tela de `SCREEN_WIDTH`x`SCREEN_HEIGHT`; o tamanho da tela
   muda o fingerprint).
 
+### Página da falha em texto (`PAGE_ON_FAIL`)
+
+**Ligado por padrão** (`PAGE_ON_FAIL=0` desliga). Uma tela mostra o que houve, mas não diz qual seletor usar. Quando o
+script falha, a página em que ele estava vira um JSON em `/app/logs/falhas/<data>/pagina.json`:
+
+```json
+{"erro": {"tipo": "NoSuchElementException", "mensagem": "...", "arquivo": "/tmp/job.py", "linha": 22},
+ "paginas": [{"url": "https://sistema.exemplo.br/consulta", "titulo": "Consulta", "texto": "...",
+   "mensagens": ["Sessão expirada"], "erros_do_console": ["..."],
+   "elementos": [{"seletor": "#pesquisar", "tag": "button", "texto": "Pesquisar", "coberto_por": "#cookies"}]}]}
+```
+
+- **Nada muda no script:** a página é lida pouco antes do `driver.quit()` dele (Chrome, UC e SeleniumBase; no Firefox, só
+  com uma exceção em andamento), ou no fim, se o browser ficou aberto. Exit code, saída e tempo do script são os mesmos;
+  a leitura leva uma fração de segundo e desiste em 4 s. Se a execução dá certo, é apagada.
+- **Prazo:** quando a imagem para o script no prazo (loop, `WORKER_DEADLINE_ENFORCE=1`), a página é lida segundos antes.
+- **Elementos:** até 100, com um seletor que acha só aquele elemento, inclusive em iframe e shadow DOM; avisa se está
+  oculto, desabilitado, fora da tela ou coberto por outro.
+- **Privacidade:** o valor digitado nos campos nunca entra, a query das URLs vira `***` e os segredos do ambiente são
+  mascarados. O texto da página pode ter dados pessoais: o arquivo fica só em `/app/logs` (não vai no `LOG_POST_URL`).
+  Ficam as últimas `SCREENSHOT_KEEP` (20) falhas, junto das telas.
+- **Limites:** com um alerta aberto ou a página travada, só endereço e título. O comando direto
+  (`docker run imagem <comando>`) não tem a captura.
+
+No script, quando quiser: `from page_summary import resumo, salvar`. Com o container rodando:
+`docker exec <container> python /app/page_summary.py ver`.
+
 ### Sinal de vida (`PING_URL`)
 
 Ping antes e depois de cada execução (uma só na execução única; cada iteração no loop), no formato do
@@ -682,7 +736,8 @@ O worker grava `/app/logs/status.json` a cada mudança de fase, com:
 
 - `fase`: `iniciando`, `pronto`, `executando`, `esperando`, `standby`, `reciclando` ou `encerrado`;
 - `desde`, a iteração e a execução atual (início, `id` e `prazo`);
-- `ultima`: exit code, resultado, `causa`, duração, `id` e `retorno` (o JSON do script, se houver);
+- `ultima`: exit code, resultado, `causa`, duração, `id`, `retorno` (o JSON do script, se houver) e `pagina` (o
+  `pagina.json` da falha, se houver);
 - `contadores`: `ok`, `falha`, `tempo_esgotado` e `sem_trabalho`;
 - `proxima_em`;
 - `partida`: o tempo de partida de cada serviço ligado (Xvfb, OpenBox, PJeOffice, VNC, preflight).
@@ -734,6 +789,7 @@ antigo (aceitar o fallback via `requests`).
 | `LOG_POST_LINES` / `LOG_POST_FULL` / `LOG_POST_TIMEOUT` | `100` / `0` / `8` | Linhas no corpo / `1` anexa o log inteiro (`worker.txt`) / tempo máximo do envio (s) |
 | `PING_URL` / `PING_URL_FILE` | — (desligado) | Ping antes (`/start`) e depois (`/<exit code>`) de cada execução (healthchecks.io, Uptime Kuma...) |
 | `SCREENSHOT_ON_FAIL` / `SCREENSHOT_INTERVAL` / `SCREENSHOT_KEEP` | `0` / `10` / `20` | `1` guarda telas do Xvfb quando o script falha em `/app/logs/falhas/` / intervalo (s) / falhas mantidas |
+| `PAGE_ON_FAIL` | `1` | Página da falha em texto (seletores, mensagens, erro) em `/app/logs/falhas/<data>/pagina.json` e no resultado do standby; `0` desliga |
 | `HANDOFF_URL` / `HANDOFF_URL_FILE` | — (desligado) | Ajuda humana pelo noVNC: aviso (POST JSON) quando o script chama `pedir_ajuda()` e com o desfecho |
 | `HANDOFF_VNC_URL` / `HANDOFF_TIMEOUT` / `HANDOFF_EXIT_CODE` | — / `600` / `69` | Link do noVNC no aviso / prazo (s) / exit code do `exigir_ajuda()` sem ajuda |
 | `HANDOFF_DISPLAY` / `HANDOFF_DONE_FILE` | display da partida / `/app/tmp/ajuda-concluida` | Onde aparece a janela "Concluí" / arquivo que conclui o pedido (`docker exec ... touch`) |
@@ -820,6 +876,8 @@ image/
     resource_usage.py    #   CPU/memória de cada execução (média, p95, pico) e relatório
     image_info.py        #   qual imagem é esta (revisão, arquitetura, browsers)
     worker_events.py     #   status.json, ping, telas da falha e log no fim do container
+    page_summary.py ...  #   página da falha em texto (hooks/) e resultado das tarefas do standby (run_records.py)
+    GUIA_SCRIPTS.md      #   guia curto para quem escreve scripts (vira o llms.txt do site)
     handoff.py           #   ajuda humana pelo noVNC (2FA, captcha): aviso, botão "Concluí", prazo
     a1cert.py ...        #   certificado A1 (a1_check.py) e relay de saída (egress_*.py)
     script_downloader.py #   download de SCRIPT_URL e HELPER_URLS
@@ -838,7 +896,7 @@ examples/
   compose/               # docker-compose de worker, standby, debug e Caddy
   scripts/               # scripts Python de exemplo
 docs/                    # guias (worker, certificados A1/CA, VNC, testes) e baseline da imagem
-scripts/                 # test-image.sh (portão), run-recipe.py, image-snapshot.sh, release-notes.sh, update-icp-brasil.py, build-site.py, vuln-scan.py/vuln-fix.py
+scripts/                 # test-image.sh (portão), try-script.py (roda um script e devolve um JSON), run-recipe.py, image-snapshot.sh, release-notes.sh, update-icp-brasil.py, build-site.py, vuln-scan.py/vuln-fix.py
 .github/workflows/       # ci.yml (PR), build-push-ghcr.yml (release com testes), nightly.yml, security.yml (vulnerabilidades), pages.yml
 ```
 
@@ -893,6 +951,7 @@ Mais detalhes em [`docs/TESTING.md`](docs/TESTING.md).
 
 ## Documentação
 
+- [Guia rápido de scripts](image/app/GUIA_SCRIPTS.md) — uma página para quem escreve scripts (gente ou agente de IA): contrato, esqueleto, armadilhas; também em [llms.txt](https://nailtongomes.github.io/rpa-worker-selenium/llms.txt)
 - [recipes/](recipes/README.md) — receitas plug and play (PC com shutup-and-run, Docker local, internet do cliente, servidor ARM)
 - [docs/WORKER.md](docs/WORKER.md) — worker em loop e modo standby
 - [docs/EGRESS_RELAY.md](docs/EGRESS_RELAY.md) — relay de saída (internet do cliente): variáveis, requisitos do relay e rotina de teste

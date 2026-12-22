@@ -10,6 +10,7 @@ on:
       - "site/**"
       - "scripts/build-site.py"
       - "Dockerfile.trixie"
+      - "image/app/GUIA_SCRIPTS.md"
       - ".github/workflows/pages.yml"
   workflow_run:
     workflows: ["Release (build, test, push to GHCR)"]
