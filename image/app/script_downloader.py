@@ -22,6 +22,11 @@ from urllib.parse import urlparse, urlsplit, urlunsplit, parse_qs, unquote
 
 MASK = "***"
 EXIT_HASH_MISMATCH = 3  # SCRIPT_SHA256 não bate: baixar de novo não resolve
+EXIT_PERMANENT = 5  # o endereço respondeu, mas sem o script: insistir por muito tempo não adianta
+EXIT_EMPTY = 6  # baixado, mas vazio: o entrypoint avisa e roda o teste de fumaça
+PERMANENT_STATUS = (401, 403, 404, 410)
+_PERMANENT = set()  # URLs cuja última falha é dessas (só na memória)
+_EMPTY = set()  # URLs que vieram vazias
 
 _CONTENT_DISP_RE = re.compile(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', re.IGNORECASE)
 
@@ -131,6 +136,22 @@ def mask_text(text: str, *urls: str, keep_path: bool = False) -> str:
     return re.sub(r"https?://[^\s'\"<>]+", lambda m: mask_url(m.group(0), keep_path), text)
 
 
+def looks_like_web_page(content: bytes) -> bool:
+    """Página HTML no lugar do script (tela de login, aviso do site): nunca é Python válido."""
+    start = content[:512].removeprefix(b"\xef\xbb\xbf").lstrip().lower()
+    return start.startswith((b"<!doctype", b"<html", b"<head", b"<?xml"))
+
+
+def is_empty(url) -> bool:
+    """O último download deste endereço veio vazio (só espaços ou nada)?"""
+    return str(url) in _EMPTY
+
+
+def is_permanent(url) -> bool:
+    """A última falha deste endereço não melhora sozinha (recusado, inexistente ou uma página)?"""
+    return str(url) in _PERMANENT
+
+
 def download_file(url, destination_path):
     """
     Download a file from a URL to a destination path.
@@ -142,10 +163,21 @@ def download_file(url, destination_path):
     Returns:
         bool: True if successful, False otherwise
     """
+    _PERMANENT.discard(str(url))
+    _EMPTY.discard(str(url))
     try:
         print(f"[downloader] Downloading from: {mask_url(url)}")
         response = requests.get(url, timeout=30)
+        if response.status_code in PERMANENT_STATUS:
+            _PERMANENT.add(str(url))
         response.raise_for_status()
+        if looks_like_web_page(response.content):
+            _PERMANENT.add(str(url))
+            print(f"[downloader] ERROR: {mask_url(url)} returned a web page (HTML), not a script: "
+                  "the link may need a login or a token, or point to the page instead of the raw file")
+            return False
+        if not response.content.strip():
+            _EMPTY.add(str(url))
         
         with open(destination_path, 'wb') as f:
             f.write(response.content)
@@ -359,13 +391,16 @@ def _run(script_url, helper_urls, scripts_dir):
         if (selected == "off" and os.getenv("SCRIPT_CLEANUP") != "1" and main_script_path
                 and expected and not verify_sha256(main_script_path, expected)):
             return EXIT_HASH_MISMATCH
+        if main_script_path and is_empty(script_url):
+            print("[downloader] WARNING: the main script is empty")
+            return EXIT_EMPTY
         if main_script_path:
             print(f"[downloader] Main script ready: {main_script_path}")
             print(f"[downloader] To execute: python {main_script_path}")
             return 0
         else:
             print("[downloader] ERROR: Failed to download main script")
-            return 1
+            return EXIT_PERMANENT if is_permanent(script_url) else 1
     else:
         print("[downloader] No SCRIPT_URL provided - nothing to download")
         return 0

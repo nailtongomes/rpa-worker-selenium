@@ -126,8 +126,11 @@ scenario_a1_certificate() {
 }
 
 scenario_python_compat() {
+    # Bibliotecas como os scripts usam + PDF assinado e .p7s com carimbo do tempo (autoridade local; a pública é
+    # `online` e só pula se estiver fora do ar)
     run_in_image "$IMAGE" bash -c \
-        "$PYTEST --junitxml=/results/junit-compat.xml /repo/tests/image/test_python_compat.py /repo/tests/image/compat"
+        "$PYTEST $(marker_filter '') --junitxml=/results/junit-compat.xml /repo/tests/image/test_timestamp.py \
+            /repo/tests/image/test_python_compat.py /repo/tests/image/compat"
 }
 
 scenario_downloads_incognito() {
@@ -388,14 +391,17 @@ scenario_loop_cleanup() {
     docker rm -f "$name" >/dev/null 2>&1
     docker run -d --name "$name" --shm-size=2g -v "$REPO:/repo:ro" "${EXTRA_ARGS[@]}" \
         -e SCRIPT_URL="$FIXTURE_URL/job_stuck.py" -e WORKER_LOOP=1 \
-        -e WORKER_TIMEOUT=8 -e WORKER_KILL_AFTER=3 -e WORKER_RESTART_DELAY=30 \
+        -e USE_XVFB=1 -e WORKER_TIMEOUT=25 -e WORKER_KILL_AFTER=3 -e WORKER_RESTART_DELAY=30 \
         --entrypoint bash "$IMAGE" -c "$WITH_FIXTURES" _ >/dev/null || return 1
     for _ in $(seq 1 90); do
         docker logs "$name" 2>&1 | grep -q "Waiting 30s before next iteration" && break
         sleep 1
     done
     # durante a espera: nem o script travado nem o Chrome dele podem continuar rodando
-    left="$(docker exec "$name" sh -c 'pgrep -af "job_stuck.py|job-stuck" | grep -v pgrep; ls -d /tmp/.org.chromium.Chromium.job-stuck 2>/dev/null' 2>&1)"
+    # nem os perfis temporários do Chrome comum, do UC (/tmp/tmpxxxxxxxx) e o do nome antigo
+    left="$(docker exec "$name" bash -c 'pgrep -af "job_stuck.py|/opt/chrome/|chromedriver|uc_driver" | grep -v pgrep
+        ls -d /tmp/{,.}org.chromium.Chromium.* /dev/shm/{,.}org.chromium.Chromium.* 2>/dev/null
+        for d in /tmp/tmp????????; do [ ! -d "$d/Default" ] || echo "$d"; done' 2>&1)"
     docker logs "$name" > "$log" 2>&1
     docker rm -f "$name" >/dev/null 2>&1
     grep -E "JOB-STUCK|timed out|Closing|Waiting" "$log" | head -8
@@ -411,6 +417,52 @@ scenario_loop_cleanup() {
     else
         ok=0
     fi
+    return "$ok"
+}
+
+scenario_self_healing() {
+    # Falhas que não podem parar o worker, em 4 containers ao mesmo tempo:
+    #  tela    Xvfb morto na iteração 1: a tela, o OpenBox, o VNC (com a senha), o noVNC e o PJeOffice voltam
+    #  apoio   porta do VNC ocupada e gravação sem FFmpeg: aviso, e o script roda
+    #  vazio   script vazio: avisa e roda o teste de fumaça
+    #  login   página de login no lugar do script: desiste na 3ª tentativa, exit 1
+    local log="$RESULTS/logs/self-healing" ok=0 pids=() name began ready
+    local -A rc=()
+    heal() {  # <nome> <variáveis do docker...>
+        local name="$1"; shift
+        run_in_image "$@" --entrypoint bash "$IMAGE" -c "$WITH_FIXTURES" _ > "$log-$name.log" 2>&1
+        echo "$?" > "$log-$name.rc"
+    }
+    heal tela -e USE_XVFB=1 -e USE_OPENBOX=1 -e USE_VNC=1 -e USE_NOVNC=1 -e USE_PJEOFFICE=1 -e VNC_PASSWORD=S3nha-VNC \
+        -e WORKER_LOOP=1 -e WORKER_MAX_ITERATIONS=3 -e WORKER_RESTART_DELAY=2 -e SCRIPT_URL="$FIXTURE_URL/job_display.py" & pids+=($!)
+    heal apoio -e USE_XVFB=1 -e USE_VNC=1 -e USE_NOVNC=1 -e VNC_PORT="$FIXTURE_PORT" -e USE_SCREEN_RECORDING=1 \
+        -e SCRIPT_URL="$FIXTURE_URL/job_ok.py" -e HELPER_URLS="$FIXTURE_URL/helper_mod.py" & pids+=($!)
+    heal vazio -e USE_XVFB=1 -e TARGET_URL="$FIXTURE_URL/" -e SCRIPT_URL="$FIXTURE_URL/job_vazio.py" & pids+=($!)
+    heal login -e SCRIPT_URL="$FIXTURE_URL/job_login.html" & pids+=($!)
+    wait "${pids[@]}"
+    for name in tela apoio vazio login; do rc[$name]="$(cat "$log-$name.rc")"; rm -f "$log-$name.rc"; done
+    grep -h -E "JOB-DISPLAY|JOB-OK|Continuing without|EMPTY|web page|does not deliver|is gone" "$log"-*.log | cut -c1-180
+
+    expect() {  # <o que se espera> <comando...>
+        local what="$1"; shift
+        if "$@"; then echo "✅ $what"; else echo "❌ $what"; ok=1; fi
+    }
+    expect "tela: exit 0" [ "${rc[tela]}" = 0 ]
+    expect "tela: tudo de pé nas 3 iterações" [ "$(grep "^JOB-DISPLAY" "$log-tela.log" | grep -vc MORTO)" -eq 3 ]
+    expect "tela: refeita uma vez só" [ "$(grep -c "Display .* is gone" "$log-tela.log")" -eq 1 ]
+    expect "tela: VNC volta com a senha, que não vaza" bash -c '
+        [ "$(grep -c "password required" "$1")" -eq 2 ] && ! grep -q "S3nha-VNC\|no password\|senha=True" "$1"' _ "$log-tela.log"
+    # Partida com todos os serviços: ~3 s; o teto largo só pega uma espera que nunca se cumpre
+    began="$(grep -m1 "Starting RPA Worker" "$log-tela.log" | cut -c2-20)"
+    ready="$(grep -m1 "Starting iteration #1" "$log-tela.log" | cut -c2-20)"
+    expect "tela: PJeOffice respondendo antes do script" grep -q "PJeOffice answering on 127.0.0.1:8800" "$log-tela.log"
+    expect "tela: partida em até 20 s ($began -> $ready)" [ "$(( $(date -d "$ready" +%s) - $(date -d "$began" +%s) ))" -le 20 ]
+    expect "apoio: script roda, exit 0" bash -c '[ "$1" = 0 ] && grep -q "JOB-OK" "$2"' _ "${rc[apoio]}" "$log-apoio.log"
+    expect "apoio: avisa VNC e gravação" [ "$(grep -c "Continuing without" "$log-apoio.log")" -eq 2 ]
+    expect "vazio: avisa e roda o teste de fumaça" bash -c '[ "$1" = 0 ] && grep -q "script is EMPTY" "$2" && grep -q "^\[smoke\]" "$2"' \
+        _ "${rc[vazio]}" "$log-vazio.log"
+    expect "login: exit 1 na 3ª tentativa" bash -c '[ "$1" = 1 ] && [ "$(grep -c "Download attempt" "$2")" -eq 3 ]' \
+        _ "${rc[login]}" "$log-login.log"
     return "$ok"
 }
 
@@ -1107,7 +1159,7 @@ SCENARIOS=(
     "browsers headless sem display:scenario_headless_no_display"
     "serviços + browsers + integração (Xvfb/OpenBox/PJeOffice/VNC/noVNC):scenario_full_services"
     "certificado A1 (ICP de teste, .p7s, PAdES, Java, browsers com mTLS):scenario_a1_certificate"
-    "compatibilidade dos scripts (PyPDF2, pandas, PyMuPDF, PyJWT, cryptography, requests... e tests/image/compat):scenario_python_compat"
+    "compatibilidade dos scripts (PyPDF2, pandas, PyMuPDF, PyJWT, cryptography... e PDF assinado/.p7s com carimbo do tempo):scenario_python_compat"
     "downloads no modo anônimo (uc+incognito - o problema continua e o contorno funciona):scenario_downloads_incognito"
     "página da falha em texto (page_summary.py) - Chrome, UC, SeleniumBase, Firefox, alerta e página travada:scenario_page_summary"
     "try-script.py - falha, prazo, PAGE_ON_FAIL=0 e sucesso num JSON:scenario_try_script"
@@ -1119,7 +1171,8 @@ SCENARIOS=(
     "download privado e limpeza em três iterações:scenario_private_download"
     "worker em loop (SCRIPT_URL + HELPER_URLS, tokens fora do log):scenario_worker_loop"
     "worker em loop com relay - pula iteração com o relay fora do ar:scenario_egress_loop"
-    "worker em loop - script travado (SIGTERM ignorado) morto com SIGKILL e Chrome esquecido fechado:scenario_loop_cleanup"
+    "worker em loop - script travado (SIGTERM ignorado) morto com SIGKILL, browsers fechados e perfis temporários apagados:scenario_loop_cleanup"
+    "autorrecuperação - Xvfb morto no loop, VNC e gravação que não sobem, script vazio e página de login:scenario_self_healing"
     "preflight na partida (PREFLIGHT_ON_START=1) - ok roda o script, falha para com exit 1:scenario_preflight_on_start"
     "restart do mesmo container - lock velho do Xvfb, travas de perfil e log grande:scenario_restart_stale_locks"
     "VNC com senha (VNC_PASSWORD) e só visualização (VNC_VIEW_ONLY):scenario_vnc_password"

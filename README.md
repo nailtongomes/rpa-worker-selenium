@@ -31,7 +31,7 @@ testada no mesmo portão num runner ARM ([receita do servidor ARM](recipes/servi
 | Python | 3.13 (venv em `/opt/venv`) | pacotes em [`requirements.txt`](requirements.txt) |
 | Google Chrome for Testing + ChromeDriver | `ARG CHROME_VERSION` | mesma versão, baixados juntos |
 | Firefox ESR (pt-BR) + GeckoDriver | `ARG FIREFOX_VERSION` / `ARG GECKODRIVER_VERSION` | profile `selenium.default-release` com NSS pronto |
-| SeleniumBase (+ Selenium, fixado por ele) | `ARG SELENIUMBASE_VERSION` (fixo; hoje 4.59.2) | versões novas passam antes pelo canário do nightly; `Driver()`, `Driver(uc=True)` e `Driver(uc=True, cft=True)` prontos com o ChromeDriver e o Chrome da imagem, sem download na hora |
+| SeleniumBase (+ Selenium, fixado por ele) | `ARG SELENIUMBASE_VERSION` (fixo; hoje 4.60.5) | versões novas passam antes pelo canário do nightly; `Driver()`, `Driver(uc=True)` e `Driver(uc=True, cft=True)` prontos com o ChromeDriver e o Chrome da imagem, sem download na hora |
 | PJeOffice Pro (com o Java 8 dele, que também é o `java`/`keytool` do PATH) | 2.5.16 | `BUILD_PJEOFFICE=1` no release |
 | ImageMagick + Ghostscript | Debian | `ENABLE_PDF_TOOLS=1` no release |
 | x11vnc + noVNC | Debian / GitHub | `ENABLE_VNC=1`, `ENABLE_NOVNC=1` no release |
@@ -693,6 +693,22 @@ Docker espera 10 s por padrão antes do SIGKILL: use `docker stop -t` ou `stop_g
 tivesse dado certo. Com `WORKER_STOP_EXIT_CODE=143` (o 128 + 15 do SIGTERM), o orquestrador vê que foi
 interrompido.
 
+### O que o worker resolve sozinho
+
+| Problema | O que acontece |
+|---|---|
+| Xvfb morre no meio do loop | antes da próxima iteração a tela volta, com OpenBox, PJeOffice, VNC e noVNC |
+| VNC, noVNC ou gravação não sobem (porta ocupada, sem FFmpeg) | aviso no log; o script roda sem eles |
+| Script travado, browser esquecido aberto | SIGTERM, SIGKILL, browsers fechados e perfis temporários do Chrome, do UC e do Firefox apagados |
+| Download do script falha por rede | novas tentativas por até 90 s (no standby, 3 tentativas) |
+| Endereço do script responde 401, 403, 404, 410 ou uma página HTML (ex.: tela de login) | desiste na 3ª tentativa (~15 s), com o motivo no log |
+| Script vazio, ou `SCRIPT_URL` vazio | aviso no log e o teste de fumaça roda no lugar |
+| `WORKER_RESTART_DELAY=2min` e outras durações inválidas | vale o padrão, com aviso |
+| `WORKER_LOOP=true`, `USE_XVFB=sim`... | continua desligado, como sempre foi, mas o log avisa: use `1` |
+| Loop que só falha | com `WORKER_MAX_FAILURES=5`, sai com exit 1 depois de 5 falhas seguidas e o restart sobe um container limpo |
+
+Se o próprio Xvfb não subir na partida, o container continua parando com erro: sem tela, nada funcionaria.
+
 ### Reciclar o container do loop (`WORKER_MAX_ITERATIONS`, `WORKER_MAX_UPTIME`)
 
 Worker em loop por dias acumula memória (Chrome, Java) e arquivos. Com `WORKER_MAX_ITERATIONS=50` ou
@@ -761,7 +777,7 @@ antigo (aceitar o fallback via `requests`).
 
 | Variável | Padrão | Descrição |
 |---|---|---|
-| `SCRIPT_URL` | — | Script Python baixado para `/tmp/` e executado |
+| `SCRIPT_URL` | — | Script Python baixado para `/tmp/` e executado; vazio, ou se o arquivo vier vazio, o log avisa e roda o teste de fumaça |
 | `SCRIPT_HIDE_URLS` | `0` | Filtra as URLs de download no ambiente da automação |
 | `SCRIPT_CLEANUP` | `0` | Tenta remover o script principal ao fim da execução |
 | `SCRIPT_PROTECTION` | `off` | Formato dos scripts baixados (`off`, `minify` ou `compiled`) |
@@ -769,7 +785,7 @@ antigo (aceitar o fallback via `requests`).
 | `HELPER_URLS` | — | Scripts auxiliares (separados por vírgula), salvos em `/app/src` |
 | `WORKER_MODE` | `pull` | `pull` (baixa e executa) ou `standby` (servidor HTTP em `/app/task_server.py`) |
 | `WORKER_LOOP` | `0` | `1` = executa em loop infinito |
-| `WORKER_TIMEOUT` | `3600` | Timeout por iteração/tarefa (s) |
+| `WORKER_TIMEOUT` | `3600` | Timeout por iteração/tarefa (segundos, ou `90s`, `30m`, `2h`); valor inválido volta ao padrão, com aviso |
 | `WORKER_KILL_AFTER` | `30` | Loop: segundos entre o SIGTERM do timeout e o SIGKILL, para o script que não para sozinho |
 | `WORKER_DEADLINE_SECS` | — | Execução única/comando direto: prazo do script, contado da partida do container (ex.: o timeout do orquestrador). Vira `WORKER_EXEC_DEADLINE` |
 | `WORKER_DEADLINE_ENFORCE` | `0` | Execução única: `1` = a imagem manda o SIGTERM no prazo (`WORKER_DEADLINE_SECS`) e o SIGKILL `WORKER_KILL_AFTER` s depois (exit 124/137) |
@@ -782,7 +798,8 @@ antigo (aceitar o fallback via `requests`).
 | `WORKER_STOP_GRACE` | `0` | `docker stop`: segundos que o script tem para terminar (recebe SIGTERM) antes de os serviços caírem; `0` = como sempre |
 | `WORKER_STOP_EXIT_CODE` | — (`0`) | Exit code do container parado por sinal (`docker stop`), ex.: `143` |
 | `WORKER_MAX_ITERATIONS` / `WORKER_MAX_UPTIME` | `0` / `0` | Loop: sai com exit 0 depois de N iterações / desse tempo (s, `12h`, `2d`), para o restart subir um container novo; `0` = nunca |
-| `WORKER_RESTART_DELAY` | `120` | Pausa entre iterações (s) |
+| `WORKER_MAX_FAILURES` | `0` | Loop: depois de N falhas **seguidas** sai com exit 1, para o restart subir um container limpo; `0` = nunca |
+| `WORKER_RESTART_DELAY` | `120` | Pausa entre iterações (segundos, ou `90s`, `5m`); valor inválido volta ao padrão, com aviso |
 | `WORKER_IDLE_EXIT_CODE` / `WORKER_IDLE_MAX_DELAY` | — / `1800` | Loop: exit code que o script usa para "nada a fazer"; a espera dobra a cada rodada vazia até o máximo (s) |
 | `WORKER_STATUS` | `0` | `1` grava `/app/logs/status.json` (fase, contadores, última execução, partida dos serviços) |
 | `LOG_POST_URL` / `LOG_POST_URL_FILE` | — (desligado) | POST com o fim do log, exit code e duração quando o container termina |
@@ -820,10 +837,12 @@ antigo (aceitar o fallback via `requests`).
 | `USE_NOVNC` / `NOVNC_PORT` | `0` / `6080` | VNC pelo navegador (requer VNC) |
 | `SCREEN_WIDTH` × `SCREEN_HEIGHT` | `1600` × `900` | Resolução do Xvfb |
 | `USE_SCREEN_RECORDING` | `0` | Grava a tela com FFmpeg (exige imagem com `ENABLE_FFMPEG=1`) |
+| `RECORDING_DIR` / `RECORDING_FILENAME` | `/app/recordings` / `recording_<data>.mp4` | Pasta e nome da gravação |
+| `PJEOFFICE_WAIT` | `20` | Segundos, no máximo, que o worker espera o PJeOffice responder em `127.0.0.1:8800` antes do primeiro script (depois só avisa); `0` não espera |
 | `PJEOFFICE_EXECUTABLE` | `/opt/pjeoffice/pjeoffice-pro.sh` | Executável do PJeOffice |
 | `PJEOFFICE_JAVA_XMX` | — (o launcher usa `2048m`) | Teto de memória (heap) do Java do PJeOffice, ex.: `512m`; o preflight avisa quando o teto deixa menos de 1 GB para o Chrome |
 | `LOG_MAX_MB` | `0` (desligado) | Arquivos de `/app/logs` maiores que isso (MB) são rodados (`.1`) |
-| `PJEOFFICE_CONFIG_DIR` | `/app/.pjeoffice-pro` | Configuração do PJeOffice |
+| `PJEOFFICE_CONFIG_DIR` / `PJEOFFICE_CONFIG_FILE` | `/app/.pjeoffice-pro` / `<pasta>/pjeoffice-pro.config` | Configuração do PJeOffice |
 | `FIREFOX_PROFILE_DIR` | `/root/.mozilla/firefox/selenium.default-release` | Profile do Firefox com NSS |
 
 ---

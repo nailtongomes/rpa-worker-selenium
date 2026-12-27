@@ -14,7 +14,7 @@ instalados em camadas posteriores, como o `websockify` do noVNC, também podem f
 (hoje: `cryptography<47` → roda 50.0.2).
 
 **Atualizar o SeleniumBase:** só depois do canário do nightly (`seleniumbase-canary`, que constrói com
-`SELENIUMBASE_VERSION=latest` e roda o `browser_stability.py`) passar com a versão nova; então troque o ARG num PR.
+`SELENIUMBASE_VERSION=latest` e roda o `browser_stability.py`; só roda quando há versão nova) passar com a versão nova; então troque o ARG num PR.
 A 4.58.0 quebrou o modo UC em produção quando a imagem seguia "sempre a mais recente". Os drivers do SeleniumBase
 são hard links do ChromeDriver da imagem e `cft_drivers/chrome-linux64` aponta para `/opt/chrome`: o build confere
 (`cmp`) e falha se o SeleniumBase baixar outro. A policy `popups.json` é necessária para o modo UC (abre páginas

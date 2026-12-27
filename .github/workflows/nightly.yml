@@ -1,13 +1,16 @@
 # =============================================================================
 # Nightly — detecta quebras vindas de fora ANTES do próximo release
 #
-# Debian Trixie, PyPI e os sites mudam sem commit neste repositório. Toda noite:
+# Debian Trixie, PyPI e os sites mudam sem commit neste repositório.
+# Toda noite (minutos):
+#   - ACs da ICP-Brasil empacotadas x repositório do ITI
+#   - canário do SeleniumBase: o mais novo do PyPI contra browser_stability.py, só quando ele
+#     não é o que a imagem usa (SELENIUMBASE_VERSION) nem passou antes com este mesmo
+#     Dockerfile; verde = pode subir o pin
+# Segunda e quinta, ou manual (~45 min de runner; scripts/nightly-plan.sh decide):
 #   - build da imagem de produção SEM cache + scripts/test-image.sh (amd64 e arm64)
 #   - relatório do que mudaria em relação à :latest publicada
-#   - canário do SeleniumBase: o mais novo do PyPI (a imagem usa o fixo em
-#     SELENIUMBASE_VERSION) contra browser_stability.py; verde = pode subir o pin
 #   - build da variante com FFmpeg + teste de gravação de tela
-#   - ACs da ICP-Brasil empacotadas x repositório do ITI
 # Nada é publicado. Falhas de workflows agendados geram e-mail do GitHub.
 # =============================================================================
 name: Nightly
@@ -20,8 +23,46 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.plan.outputs.full }}
+      canary: ${{ steps.plan.outputs.canary == 'true' && steps.passed.outputs.cache-hit != 'true' }}
+      canary-key: ${{ steps.key.outputs.key }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: What to run today (scripts/nightly-plan.sh)
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+        run: scripts/nightly-plan.sh | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
+      - name: Canary marker name
+        id: key
+        run: |
+          echo "key=canary-ok-${{ steps.plan.outputs.newest }}-${{ hashFiles('Dockerfile.trixie', 'requirements.txt', 'image/app/browser_stability.py') }}" >> "$GITHUB_OUTPUT"
+
+      # Esta versão já passou no canário com esta mesma imagem? (sem versão conhecida, não procura)
+      - name: Did this version already pass?
+        id: passed
+        if: steps.plan.outputs.newest != ''
+        uses: actions/cache/restore@v5
+        with:
+          path: canary-ok.txt
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
   production-image:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
     name: production-image (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -96,6 +137,8 @@ jobs:
   # Mesmo build do release com SELENIUMBASE_VERSION=latest + browser_stability.py com os limites de
   # produção. Falha aqui = não subir o pin (ARG SELENIUMBASE_VERSION no Dockerfile.trixie).
   seleniumbase-canary:
+    needs: plan
+    if: needs.plan.outputs.canary == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -134,6 +177,13 @@ jobs:
             -v "$(pwd)/canary:/results" rpa-worker:seleniumbase-latest \
             python /app/browser_stability.py --out /results --label "seleniumbase-${newest}" \
               --mode uc-headful --scenarios modos,sequencial,sessoes,recuperacao,uc_especial
+          echo "$newest" > canary-ok.txt
+
+      - name: Remember that this version passed
+        uses: actions/cache/save@v5
+        with:
+          path: canary-ok.txt
+          key: ${{ needs.plan.outputs.canary-key }}
 
       - name: Upload results
         if: always()
@@ -165,6 +215,8 @@ jobs:
           exit "$status"
 
   screen-recording-variant:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

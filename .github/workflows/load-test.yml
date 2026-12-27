@@ -17,13 +17,7 @@ on:
       pjeoffice:
         description: 'PJeOffice ligado (1) ou não (0)'
         default: '1'
-  # mudou o teste de carga numa branch: roda para conferir
-  push:
-    branches-ignore: [main]
-    paths:
-      - 'scripts/load-test.py'
-      - 'tests/load/**'
-      - '.github/workflows/load-test.yml'
+  # Só manual: são até ~1 h em cada arquitetura. Mudou o teste numa branch? Dispare nela.
 
 permissions:
   contents: read

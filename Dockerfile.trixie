@@ -9,11 +9,11 @@
 FROM debian:trixie-slim AS builder
 
 # https://googlechromelabs.github.io/chrome-for-testing/
-ARG CHROME_VERSION=158.0.8127.36
+ARG CHROME_VERSION=159.0.8154.112
 # OLD: 156.0.8078.47
 
 # https://www.firefox.com/en-US/releases/
-ARG FIREFOX_VERSION=153.7.0esr
+ARG FIREFOX_VERSION=153.9.0esr
 #153.5.1esr 140.12.0esr
 ARG GECKODRIVER_VERSION=0.37.1
 
@@ -490,7 +490,7 @@ fi
 # ============================================================================
 COPY requirements.txt .
 ARG SELENIUMBASE_REFRESH=""
-ARG SELENIUMBASE_VERSION=4.59.2
+ARG SELENIUMBASE_VERSION=4.60.5
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=bind,source=image/patch_oscrypto.py,target=/tmp/patch_oscrypto.py \
     apt-get update \

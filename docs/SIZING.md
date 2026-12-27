@@ -149,8 +149,8 @@ só com a VPS.
 
 1. **Teste de carga no GitHub** (4 vCPU, 16 GB, x86 e ARM, ~50 min): Actions → "Teste de carga (workers por
    máquina)" → Run workflow. Você pode mudar os níveis, a duração, o `--cpus` e o PJeOffice. O resumo aparece
-   na página da execução, e o `resultado.json` fica nos artefatos. Ele também roda sozinho quando
-   `scripts/load-test.py`, `tests/load/` ou o workflow mudam numa branch.
+   na página da execução, e o `resultado.json` fica nos artefatos. Ele só roda quando
+   alguém dispara (gasta até ~1 h em cada arquitetura); para testar uma mudança, dispare na branch.
 2. **Na sua VPS** (o número que vale para ela; rode com a máquina sem outros workers):
    ```bash
    git clone https://github.com/nailtongomes/rpa-worker-selenium && cd rpa-worker-selenium

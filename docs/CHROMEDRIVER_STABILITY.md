@@ -158,7 +158,7 @@ Contra a `:latest` atual (sem a correção), o portão **reprova** com `CHROMEDR
   `pip install`, depois do `requirements.txt`, como o `--upgrade` antigo. Num pip só daria `ResolutionImpossible`: o
   `requirements.txt` fixa `psutil==6.1.0`, que o SeleniumBase novo recusa. O resultado é igual ao de produção
   (SeleniumBase 4.59.2, Selenium 4.54.0, psutil 7.2.2) e o `pip check` fica limpo. O SeleniumBase fixa o Selenium.
-- **Canário:** todo dia, o job `seleniumbase-canary` do nightly constrói a imagem igual à do release com
+- **Canário:** quando o PyPI tem versão diferente da fixa, o job `seleniumbase-canary` do nightly constrói a imagem igual à do release com
   `SELENIUMBASE_VERSION=latest` e roda o `browser_stability.py` com os limites de produção.
   - **Verde:** suba o ARG num PR, que passa pelo portão completo.
   - **Vermelho:** não promova.
@@ -166,6 +166,8 @@ Contra a `:latest` atual (sem a correção), o portão **reprova** com `CHROMEDR
   release já trazem o diff do `pip freeze`.
 - **Rollback:** tags `sha-<7>` (GitHub Release) ou um build com `--build-arg SELENIUMBASE_VERSION=<versão anterior>`.
 - `SELENIUMBASE_VERSION=latest` volta ao comportamento antigo (`pip install --upgrade seleniumbase`).
+- **4.60.5 (promovida em 27/12/2026, com o canário verde no mesmo dia),** junto com Chrome 159.0.8154.112 e Firefox
+  153.9.0esr. Traz o Selenium 4.55.0; as bibliotecas de PDF, assinatura e certificado não mudam de versão.
 - **4.59.2 (promovida em 30/11/2026, depois do canário verde de 29/11).** Ela corrige o UC sem precisar da policy (a
   policy continua, como segunda proteção) e passou a mandar Client Hints coerentes com o user agent quando o
   SeleniumBase troca o user agent no modo CDP (CDP headless, ou `agent=`): antes, os valores de alta entropia vinham

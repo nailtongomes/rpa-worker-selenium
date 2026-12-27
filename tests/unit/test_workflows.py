@@ -322,3 +322,67 @@ def test_seleniumbase_pinned_in_production_and_canary_tries_the_newest():
     assert {k: v for k, v in args.items() if k.startswith(("BUILD_", "ENABLE_"))} == release_features
     run = "\n".join(step.get("run", "") for step in canary["steps"])
     assert "browser_stability.py" in run and "--memory=2g" in run and "uc_especial" in run
+
+
+# --- sem gastar minutos à toa ----------------------------------------------------------------
+
+@pytest.mark.parametrize("files, needs_image", [
+    (["README.md", "docs/WORKER.md", "site/index.html", "tests/unit/test_site.py"], False),
+    ([".github/workflows/nightly.yml", "scripts/nightly-plan.sh"], False),
+    (["docs/DOWNLOADS.md"], True),  # o portão executa o trecho de código deste guia
+    (["README.md", "image/app/entrypoint.sh"], True),
+    (["Dockerfile.trixie"], True), (["requirements.txt"], True), ([".dockerignore"], True),
+    (["scripts/test-image.sh"], True), (["tests/image/test_browsers.py"], True),
+    (["recipes/shutup-and-run/teste-a1.json"], True), (["examples/scripts/x.py"], True),
+    ([".github/workflows/ci.yml"], True), ([".github/workflows/build-push-ghcr.yml"], True),
+    (["arquivo-novo-qualquer"], True), ([], True)])  # na dúvida, testa
+def test_which_prs_build_the_image(files, needs_image):
+    import subprocess
+
+    out = subprocess.run([str(REPO_ROOT / "scripts" / "ci-needs-image.sh")], input="".join(f + "\n" for f in files),
+                         capture_output=True, text=True, check=True).stdout.strip()
+    assert out == str(needs_image).lower()
+
+
+def test_ci_skips_the_image_only_when_nothing_in_it_changed():
+    ci = _load(CI)
+    assert ci["jobs"]["image"]["if"] == "needs.unit-tests.outputs.image == 'true'"
+    scope = next(s["run"] for s in _steps(ci, "unit-tests") if s.get("id") == "scope")
+    assert "scripts/ci-needs-image.sh" in scope and "push) image=false" in scope and "*) image=true" in scope
+    # o que o push na main deixa de testar no CI, o release testa antes de publicar
+    assert {"Dockerfile.trixie", "requirements.txt", "image/**"} <= set(_load(RELEASE)["on"]["push"]["paths"])
+    assert "if" not in _load(RELEASE)["jobs"]["build-and-push"]
+
+
+@pytest.mark.parametrize("event, weekday, pypi, full, canary", [
+    ("schedule", "1", "igual", "true", "false"), ("schedule", "4", "igual", "true", "false"),
+    ("schedule", "2", "igual", "false", "false"), ("schedule", "7", "99.0.0", "false", "true"),
+    ("workflow_dispatch", "2", "igual", "true", "false"), ("schedule", "3", None, "false", "true")])
+def test_nightly_plan(tmp_path, event, weekday, pypi, full, canary):
+    import json
+    import subprocess
+
+    pinned = re.search(r"^ARG SELENIUMBASE_VERSION=(.+)$", (REPO_ROOT / "Dockerfile.trixie").read_text(), re.M).group(1)
+    answer = tmp_path / "pypi.json"
+    version = pinned if pypi == "igual" else pypi
+    answer.write_text(json.dumps({"info": {"version": version}}) if pypi else "<html>fora do ar</html>")
+    out = subprocess.run([str(REPO_ROOT / "scripts" / "nightly-plan.sh")], capture_output=True, text=True, check=True,
+                         env={**os.environ, "EVENT": event, "WEEKDAY": weekday, "PYPI_JSON": str(answer)}).stdout
+    assert out.split() == [f"full={full}", f"newest={version or ''}", f"canary={canary}"]
+
+
+def test_nightly_heavy_jobs_follow_the_plan():
+    jobs = _load(NIGHTLY)["jobs"]
+    for job in ("production-image", "screen-recording-variant"):
+        assert jobs[job]["needs"] == "plan" and jobs[job]["if"] == "needs.plan.outputs.full == 'true'"
+    assert jobs["seleniumbase-canary"]["if"] == "needs.plan.outputs.canary == 'true'"
+    assert "needs" not in jobs["icp-brasil"], "a conferência da ICP-Brasil é barata e roda todo dia"
+    # o canário só é dado como aprovado depois do teste, com a chave que o plano procura
+    steps = _steps(_load(NIGHTLY), "seleniumbase-canary")
+    test = _index(steps, lambda s: "browser_stability.py" in s.get("run", ""), "teste")
+    save = _index(steps, lambda s: "actions/cache/save" in s.get("uses", ""), "marca")
+    assert test < save and "if" not in steps[save]
+
+
+def test_load_test_is_manual_only():
+    assert set(_load(WORKFLOWS_DIR / "load-test.yml")["on"]) == {"workflow_dispatch"}

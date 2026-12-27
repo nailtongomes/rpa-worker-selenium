@@ -63,6 +63,42 @@ finally:
 
 Exemplo completo: [`examples/scripts/example_a1_certificate.py`](../examples/scripts/example_a1_certificate.py).
 
+### Carimbo do tempo (RFC 3161)
+
+O `a1cert` assina sem carimbo. Se o destino exigir, use o endesive direto com o endereço do serviço (só o hash da
+assinatura vai para ele):
+
+```python
+from asn1crypto import cms
+from endesive import signer
+from endesive.pdf import cms as pdf_cms
+
+TSA = "http://timestamp.digicert.com"   # ou o serviço contratado (timestampcredentials={"username":..., "password":...})
+data = open("/tmp/peticao.pdf", "rb").read()
+
+# PDF -> .p7s com o PDF embutido e carimbo
+der = signer.sign(data, cert.private_key, cert.certificate, cert.chain, "sha256", attrs=True, timestampurl=TSA)
+info = cms.ContentInfo.load(der)
+info["content"]["encap_content_info"] = cms.ContentInfo({"content_type": "data", "content": data})
+open("/tmp/peticao.pdf.p7s", "wb").write(info.dump())   # sem force=True
+
+# PDF assinado por dentro, com carimbo
+dct = {"aligned": 16384, "sigflags": 3, "reason": "Assinatura digital", "location": "Brasil",
+       "contact": cert.subject_cn, "signingdate": "D:20261227120000+00'00'"}
+sig = pdf_cms.sign(data, dct, cert.private_key, cert.certificate, cert.chain, "sha256", timestampurl=TSA)
+open("/tmp/assinado.pdf", "wb").write(data + sig)
+```
+
+Dois cuidados, medidos com serviços públicos:
+
+- **`"aligned": 16384` no PDF.** Sem ele o endesive pede dois carimbos e falha com `AssertionError` quando o segundo
+  vem com outro tamanho, o que acontece de vez em quando.
+- **`dump()` sem `force=True` no `.p7s`.** Com o carimbo dentro, `dump(force=True)` levou 46 s (0 s sem ele).
+
+Esses caminhos são testados antes de cada release (`tests/image/test_timestamp.py`), com uma autoridade de carimbo
+local e, quando está no ar, com uma pública. Carimbo de serviço público serve para teste: para valor jurídico no
+Brasil, use uma ACT credenciada na ICP-Brasil.
+
 ### Funções
 
 | Função | O que faz |

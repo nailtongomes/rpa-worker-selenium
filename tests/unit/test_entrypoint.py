@@ -84,6 +84,8 @@ def test_entrypoint_shellcheck_errors():
         ("WORKER_STOP_EXIT_CODE", ""),
         ("WORKER_MAX_ITERATIONS", "0"),
         ("WORKER_MAX_UPTIME", "0"),
+        ("WORKER_MAX_FAILURES", "0"),  # loop que só falha continua tentando, como antes
+        ("PJEOFFICE_WAIT", "20"),
         ("WORKER_DEADLINE_ENFORCE", "0"),  # o prazo só informa o script, como antes
         ("WORKER_ENV_REFRESH", "0"),  # WORKER_ENV_URL só na partida, como antes
         ("WORKER_RESULT_FILE", "/app/tmp/retorno.json"),
@@ -371,7 +373,7 @@ def test_clear_stale_locks(tmp_path, owner, browsers, xlock_kept, profile_locks_
         prelude = (f"find() {{ printf '%s\\0' '{profile / 'SingletonLock'}'; }}\n"
                    f"browser_pids() {{ [ -n '{browsers}' ] && echo {browsers}; return 0; }}\n"
                    "remove_browser_temp() { echo TEMP-LIMPO; }\n")
-        result = _run_function(tmp_path, ["clear_stale_locks"], "clear_stale_locks",
+        result = _run_function(tmp_path, ["clear_display_lock", "clear_stale_locks"], "clear_stale_locks",
                                env={"DISPLAY": f":{display}", "FIREFOX_PROFILE_DIR": str(firefox)},
                                prelude=prelude)
         assert result.returncode == 0, result.stderr
@@ -456,9 +458,12 @@ def test_vnc_password_never_in_argv_or_children(entrypoint_text):
     # a senha só passa por printf (builtin, fora do argv) e nunca vai para o log
     for line in body.splitlines():
         if "VNC_PASSWORD}" in line and "VNC_PASSWORD_FILE" not in line:
-            assert line.strip().startswith(("printf", "if [", "elif", "unset")) or "-n \"${VNC_PASSWORD" in line, line
+            assert line.strip().startswith(("printf", "if [", "elif", "unset")) or "-n \"${VNC_PASSWORD" in line \
+                or line.strip().endswith('VNC_PASSWORD_KEPT="${VNC_PASSWORD}"'), line
         if line.strip().startswith("echo"):
-            assert "VNC_PASSWORD}" not in line
+            assert "VNC_PASSWORD}" not in line and "VNC_PASSWORD_KEPT" not in line
+    # a cópia para reabrir o VNC junto com a tela (ensure_display) nunca vai para o ambiente dos scripts
+    assert "export VNC_PASSWORD_KEPT" not in entrypoint_text and "unset VNC_PASSWORD_KEPT\n" in entrypoint_text
 
 
 def test_script_hash_mismatch_is_not_retried(entrypoint_text):
