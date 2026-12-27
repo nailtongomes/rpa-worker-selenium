@@ -104,7 +104,8 @@ As regras por assunto ficam em arquivos separados. Leia só o que a tarefa toca,
 
 ## CI e release
 
-- `ci.yml` (todo PR): `unit-tests` → build com as mesmas flags do release →
+- `ci.yml` (todo PR; na `main`, só `unit-tests`; PR que não toca na imagem nem no portão não a constrói:
+  `scripts/ci-needs-image.sh`): `unit-tests` → build com as mesmas flags do release →
   `scripts/test-image.sh` (bloqueante) → ClearCote (informativo, `continue-on-error`). O job `image`
   roda em matriz: amd64 (`ubuntu-latest`) e arm64 (`ubuntu-24.04-arm`), os dois bloqueantes.
 - `build-push-ghcr.yml` (push na `main` que muda `Dockerfile.trixie`, `requirements.txt`,
@@ -113,7 +114,8 @@ As regras por assunto ficam em arquivos separados. Leia só o que a tarefa toca,
   tags `latest`, `sha-<7>`, `YYYYMMDD-HHMMSS` → GitHub Release com digest, PRs, diff da imagem e
   comandos de rollback (`scripts/release-notes.sh`, informativo). Em matriz: o arm64 publica as mesmas
   tags com sufixo `-arm64` (sem GitHub Release próprio). Mantém 10 versões no GHCR (5 por arquitetura).
-- `nightly.yml`: build diário sem cache + portão + relatório do que mudaria + variante FFmpeg.
+- `nightly.yml`: segunda e quinta, build sem cache + portão + relatório do que mudaria + variante FFmpeg; todo dia,
+  ICP-Brasil e canário do SeleniumBase (só versão nova).
 - `security.yml`: vulnerabilidades da imagem publicada todo dia, PR de correção (merge humano) e issue
   ([docs/VULNERABILITIES.md](docs/VULNERABILITIES.md)). CI e release reprovam dependência comprometida.
 - Regras travadas em `tests/unit/test_workflows.py`: push só depois do portão, mesmas flags

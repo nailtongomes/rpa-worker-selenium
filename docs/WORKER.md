@@ -242,7 +242,7 @@ curl http://localhost:8080/health
 | `WORKER_MODE` | `pull` | Set to `standby` to enable HTTP server mode |
 | `TASK_SERVER_PORT` | `8080` | Port for HTTP server to listen on |
 | `TASK_AUTH_TOKEN` | `""` | Bearer token for authentication (optional but recommended) |
-| `WORKER_TIMEOUT` | `3600` | Script execution timeout in seconds |
+| `WORKER_TIMEOUT` | `3600` | Script execution timeout (seconds, or `90s`, `30m`, `2h`) |
 
 ### Security
 

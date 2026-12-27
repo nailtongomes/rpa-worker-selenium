@@ -78,5 +78,13 @@ Histórico das fases do projeto. Leia só quando precisar do contexto de uma dec
   página da falha em texto ligada por padrão (`PAGE_ON_FAIL`), `scripts/try-script.py`, guia curto de scripts
   (`GUIA_SCRIPTS.md`, `llms.txt`) e este AGENTS dividido por assunto; ACs da ICP-Brasil atualizadas e download do ITI
   com novas tentativas (o nightly ficou vermelho por isso em dezembro de 2026).
+- [x] **Prevenção de falhas e autorrecuperação:** limpeza dos perfis do Chrome atual e do UC, serviço de apoio que falha
+  não derruba o container, durações inválidas voltam ao padrão, tela refeita no meio do loop, `WORKER_MAX_FAILURES`,
+  desistência rápida em 404/403/página de login, aviso de script vazio (teste de fumaça), standby com novas tentativas
+  e saída fora do UTF-8, partida ~4 s mais rápida e espera pelo PJeOffice (`PJEOFFICE_WAIT`). SeleniumBase 4.60.5,
+  Chrome 159.0.8154.112, Firefox 153.9.0esr. Testes de PDF assinado e `.p7s` com carimbo do tempo.
+- [x] **Menos minutos no GitHub Actions:** o merge não repete no CI o que o release já faz, PR sem efeito na imagem não a
+  constrói (`scripts/ci-needs-image.sh`), nightly completo só segunda e quinta e canário só para versão nova
+  (`scripts/nightly-plan.sh`), teste de carga só manual.
 - [ ] **Fase 3:** alinhar `requirements.txt` com o que de fato roda (`cryptography`, `psutil`,
   `oscrypto`); revisar `set -e` x falha no download do profile.

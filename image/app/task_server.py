@@ -29,6 +29,7 @@ in /app/logs/runs, so it survives the restart after the task. GET /tasks lists t
 """
 
 import os
+import re
 import signal
 import sys
 import json
@@ -43,7 +44,7 @@ from flask import Flask, request, jsonify
 import page_summary
 import run_records
 import script_protection as protection
-from script_downloader import download_file, get_filename_from_url, mask_text, mask_url
+from script_downloader import download_file, get_filename_from_url, is_empty, is_permanent, mask_text, mask_url
 import worker_env
 import worker_events
 
@@ -60,7 +61,18 @@ stop_requested = threading.Event()
 # Configuration from environment variables
 TASK_SERVER_PORT = int(os.getenv("TASK_SERVER_PORT", "8080"))
 TASK_AUTH_TOKEN = os.getenv("TASK_AUTH_TOKEN", "")
-WORKER_TIMEOUT = int(os.getenv("WORKER_TIMEOUT", "3600"))
+DOWNLOAD_WAITS = (2, 5)  # seconds before the 2nd and the 3rd try
+
+
+def duration_seconds(value, default=3600) -> int:
+    """Seconds from "3600", "90s", "30m", "2h" or "1d" (as the loop takes them); ``default`` otherwise."""
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([smhd]?)", str(value or "").strip())
+    if not match:
+        return default
+    return int(float(match.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)])
+
+
+WORKER_TIMEOUT = duration_seconds(os.getenv("WORKER_TIMEOUT"))
 PAGE_FILE = "/app/tmp/pagina.json"
 RESOURCE_USAGE = pathlib.Path(__file__).resolve().parent / "resource_usage.py"
 
@@ -102,6 +114,17 @@ def page_env(env):
         return env
     path = current.get("PYTHONPATH") or str(RESOURCE_USAGE.parent)
     return {**current, "PYTHONPATH": f"{RESOURCE_USAGE.parent / 'hooks'}:{path}"}
+
+
+def download_with_retry(url, destination) -> bool:
+    """download_file, with short retries for a network hiccup (not for 404, 403 or a web page)."""
+    for wait in (*DOWNLOAD_WAITS, None):
+        if download_file(url, destination):
+            return True
+        if wait is None or is_permanent(url) or stop_requested.wait(wait):
+            return False
+        print(f"{log_timestamp()} 🔄 Trying the download again...")
+    return False
 
 
 def failure_page():
@@ -270,20 +293,23 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
             run_dir = tempfile.mkdtemp(prefix=".worker-run-", dir=temp_path)
         
         if protection.mode() == "off" and not run_dir:
-            if not download_file(script_url, str(destination)):
+            if not download_with_retry(script_url, str(destination)):
                 print(f"{log_timestamp()} ❌ Failed to download script")
                 outcome["causa"] = "download_falhou"
                 record_end()
                 return
             os.chmod(destination, 0o755)
         else:
-            prepared = protection.prepare(script_url, destination, download_file, run_dir=run_dir)
+            prepared = protection.prepare(script_url, destination, download_with_retry, run_dir=run_dir)
             if not prepared:
                 outcome["causa"] = "download_falhou"
                 raise protection.ProtectionError("Script download failed")
             destination = pathlib.Path(prepared)
         print(f"{log_timestamp()} ✅ Script downloaded successfully: {destination}")
         
+        if is_empty(script_url):
+            print(f"{log_timestamp()} ⚠️  The downloaded script is EMPTY: none of your code will run")
+
         # If there's a payload, save it to a JSON file that the script can read
         if task_payload:
             payload_file = temp_path / "task_payload.json"
@@ -319,12 +345,13 @@ def download_and_execute_script(script_url, script_name, task_payload=None, scri
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",  # a stray Latin-1 byte in the output must not lose the task's result
             start_new_session=True,
             env=env,
         )
         current_proc = proc
         try:
-            stdout, stderr = proc.communicate(timeout=WORKER_TIMEOUT)
+            stdout, stderr = proc.communicate(timeout=WORKER_TIMEOUT or None)
             stopped = stop_requested.is_set()
             code = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
             outcome.update(exit_code=code, causa=worker_events.causa(code, stopped=stopped), stdout=stdout,

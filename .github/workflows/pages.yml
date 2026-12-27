@@ -1,7 +1,7 @@
 name: Pages (project site)
 
-# Publishes site/ to GitHub Pages: on changes to the site (or to the versions it shows) on main,
-# after every successful release (to refresh the "current version" block) and on demand.
+# Publishes site/ to GitHub Pages: on changes to the site on main, after every
+# successful release (new versions only show up once the image is out) and on demand.
 # Needs Settings > Pages > Source: "GitHub Actions" (once).
 on:
   push:
@@ -9,7 +9,6 @@ on:
     paths:
       - "site/**"
       - "scripts/build-site.py"
-      - "Dockerfile.trixie"
       - "image/app/GUIA_SCRIPTS.md"
       - ".github/workflows/pages.yml"
   workflow_run:

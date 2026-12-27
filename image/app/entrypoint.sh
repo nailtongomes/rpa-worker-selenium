@@ -92,6 +92,9 @@ export PJEOFFICE_CONFIG_FILE=${PJEOFFICE_CONFIG_FILE:-${PJEOFFICE_CONFIG_DIR}/pj
 export PJEOFFICE_EXECUTABLE=${PJEOFFICE_EXECUTABLE:-/opt/pjeoffice/pjeoffice-pro.sh}
 # Max Java heap of PJeOffice (e.g. 512m). Empty keeps the launcher's own -Xmx2048m.
 export PJEOFFICE_JAVA_XMX=${PJEOFFICE_JAVA_XMX:-}
+# Seconds to wait for PJeOffice to answer on 127.0.0.1:8800 before the first script (it only warns
+# when the time runs out). 0 = do not wait.
+export PJEOFFICE_WAIT=${PJEOFFICE_WAIT:-20}
 
 # Screen recording configuration
 export RECORDING_DIR=${RECORDING_DIR:-/app/recordings}
@@ -122,6 +125,9 @@ export WORKER_STOP_EXIT_CODE=${WORKER_STOP_EXIT_CODE:-}
 # or 30m, 12h, 2d), between iterations, so the restart policy starts a fresh one. 0 = never.
 export WORKER_MAX_ITERATIONS=${WORKER_MAX_ITERATIONS:-0}
 export WORKER_MAX_UPTIME=${WORKER_MAX_UPTIME:-0}
+# Loop mode: end the container (exit 1) after this many failed iterations in a row, so the restart
+# policy starts a fresh one instead of repeating the same failure forever. 0 = never.
+export WORKER_MAX_FAILURES=${WORKER_MAX_FAILURES:-0}
 # Single run (SCRIPT_URL, no loop): 1 = the image itself sends SIGTERM at WORKER_EXEC_DEADLINE
 # (WORKER_DEADLINE_SECS) and SIGKILL WORKER_KILL_AFTER seconds later, exit 124/137 as in the loop.
 # 0 = the deadline only informs the script, as always.
@@ -196,6 +202,7 @@ export EGRESS_LOCAL_PORT=${EGRESS_LOCAL_PORT:-3128}
 
 # PIDs for background processes
 XVFB_PID=""
+XVFB_OURS=0  # 1 once the entrypoint started the display itself: ensure_display brings it back
 OPENBOX_PID=""
 PJEOFFICE_PID=""
 FFMPEG_PID=""
@@ -206,6 +213,10 @@ CHILD_PID=""
 PAGE_WATCH_PID=""
 SCREEN_WATCH_PID=""
 STOPPED_BY_SIGNAL=0
+# VNC_PASSWORD leaves the environment on the first start; kept here (never exported) in case x11vnc
+# has to be started again with the display (ensure_display): it must not come back without a password
+unset VNC_PASSWORD_KEPT
+VNC_PASSWORD_KEPT=""
 
 # Timestamp function for logging
 log_timestamp() {
@@ -217,6 +228,34 @@ log_image_info() {
     local info
     info="$(python /app/image_info.py 2>/dev/null)" || info="🏷️  Imagem: versão desconhecida"
     echo "$(log_timestamp) ${info}"
+}
+
+# Values the image cannot use. A wrong duration used to be silent and harmful: `sleep 2min` fails at once,
+# so the loop ran with no pause; `timeout 1hora` never ran the script. Those go back to the default. A flag
+# that is not 0 or 1 (true, yes...) stays off, as always, but the log now says so.
+check_env_values() {
+    local entry name default value
+    for entry in WORKER_TIMEOUT=3600 WORKER_KILL_AFTER=30 WORKER_RESTART_DELAY=120; do
+        name="${entry%%=*}"
+        default="${entry#*=}"
+        value="${!name}"
+        if ! [[ "$value" =~ ^[0-9]+([.][0-9]+)?[smhd]?$ ]]; then
+            echo "$(log_timestamp) ⚠️  ${name} is not a duration (use seconds, or 30s, 5m, 2h): using ${default}s"
+            export "${name}=${default}"
+        fi
+    done
+    for name in USE_XVFB USE_OPENBOX USE_VNC USE_NOVNC USE_PJEOFFICE USE_SCREEN_RECORDING WORKER_LOOP \
+        WORKER_CLEANUP WORKER_STATUS WORKER_DEADLINE_ENFORCE WORKER_ENV_REFRESH RESOURCE_SUMMARY PREFLIGHT_ON_START \
+        LOG_POST_FULL SCREENSHOT_ON_FAIL VNC_VIEW_ONLY PAGE_ON_FAIL EGRESS_REQUIRED SCRIPT_HIDE_URLS SCRIPT_CLEANUP; do
+        case "${!name:-}" in
+            ""|0|1) ;;
+            *) echo "$(log_timestamp) ⚠️  ${name} only accepts 1 or 0: the value given counts as OFF (use ${name}=1 to turn it on)" ;;
+        esac
+    done
+    case "${WORKER_MODE}" in
+        pull|standby) ;;
+        *) echo "$(log_timestamp) ⚠️  WORKER_MODE only accepts pull or standby: running as pull" ;;
+    esac
 }
 
 # Setup directories with proper permissions
@@ -277,19 +316,23 @@ rotate_logs() {
 # so Xvfb refuses to start ("Server is already active for display") and Chrome/Firefox
 # think the profile is in use. Runs before any service or browser starts; a lock whose
 # owner is really running (an Xvfb on the display, any browser) is left alone.
-clear_stale_locks() {
-    local display_num lock pid file
-    local removed=0
+clear_display_lock() {
+    local display_num lock pid
     display_num="${DISPLAY#*:}"
     display_num="${display_num%%.*}"
     lock="/tmp/.X${display_num}-lock"
-    if [ -e "$lock" ]; then
-        pid="$(tr -dc '0-9' < "$lock" 2>/dev/null)" || pid=""
-        if [ -z "$pid" ] || [ "$(cat "/proc/${pid}/comm" 2>/dev/null)" != "Xvfb" ]; then
-            rm -f "$lock" "/tmp/.X11-unix/X${display_num}"
-            echo "$(log_timestamp) 🧹 Removed stale Xvfb lock ${lock} (from a previous run)"
-        fi
+    [ -e "$lock" ] || return 0
+    pid="$(tr -dc '0-9' < "$lock" 2>/dev/null)" || pid=""
+    if [ -z "$pid" ] || [ "$(cat "/proc/${pid}/comm" 2>/dev/null)" != "Xvfb" ]; then
+        rm -f "$lock" "/tmp/.X11-unix/X${display_num}"
+        echo "$(log_timestamp) 🧹 Removed stale Xvfb lock ${lock} (from a previous run)"
     fi
+}
+
+clear_stale_locks() {
+    local file
+    local removed=0
+    clear_display_lock
 
     [ -z "$(browser_pids)" ] || return 0
     # Chrome: Singleton* in any profile (tmp, /app, /root, volumes under them);
@@ -860,16 +903,26 @@ start_xvfb() {
             XVFB_PID=""
             return 1
         fi
-        sleep 1
+        sleep 0.1
         attempt=$((attempt + 1))
-        if [ $attempt -ge 10 ]; then
+        if [ $attempt -ge 100 ]; then
             echo "$(log_timestamp) ❌ Xvfb failed to start"
             return 1
         fi
     done
     
+    XVFB_OURS=1
     echo "$(log_timestamp) ✅ Xvfb started successfully (PID: ${XVFB_PID})"
     return 0
+}
+
+openbox_ready() {
+    xprop -display "${DISPLAY}" -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 0x
+}
+
+# Something listening on 127.0.0.1:$1?
+port_open() {
+    (exec 3<> "/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
 
 # Start OpenBox window manager
@@ -916,8 +969,12 @@ EOF
     openbox --sm-disable &
     OPENBOX_PID=$!
     
-    # Give OpenBox time to initialize
-    sleep 2
+    # Ready when it announces itself on the display (up to 2 s, the fixed wait there used to be)
+    local attempt=0
+    while [ "$attempt" -lt 20 ] && ! openbox_ready; do
+        sleep 0.1
+        attempt=$((attempt + 1))
+    done
     
     echo "$(log_timestamp) ✅ OpenBox started (PID: ${OPENBOX_PID})"
     return 0
@@ -966,6 +1023,81 @@ pjeoffice_launcher_with_xmx() {
     sed "s/-Xmx[0-9]*[mMgG]/-Xmx${xmx}/" "${PJEOFFICE_EXECUTABLE}" > "$custom" && chmod 755 "$custom" || return 1
     echo "$(log_timestamp) ☕ PJeOffice Java heap limited to ${xmx} (PJEOFFICE_JAVA_XMX)" >&2
     echo "$custom"
+}
+
+# PJeOffice takes a second or so to open 127.0.0.1:8800: a script that signs right away would not find
+# it. Waits up to PJEOFFICE_WAIT seconds, then only warns.
+wait_pjeoffice() {
+    [ "${USE_PJEOFFICE}" = "1" ] && [ -n "${PJEOFFICE_PID}" ] || return 0
+    if ! [[ "${PJEOFFICE_WAIT}" =~ ^[0-9]+$ ]]; then
+        echo "$(log_timestamp) ⚠️  PJEOFFICE_WAIT is not a whole number of seconds: using 20"
+        PJEOFFICE_WAIT=20
+    fi
+    local limit=$((10#${PJEOFFICE_WAIT})) began=$SECONDS
+    [ "$limit" -gt 0 ] || return 0
+    until curl -s --noproxy '*' -m 2 -o /dev/null http://127.0.0.1:8800/pjeOffice/; do
+        if [ $((SECONDS - began)) -ge "$limit" ]; then
+            echo "$(log_timestamp) ⚠️  PJeOffice did not answer on 127.0.0.1:8800 within ${limit}s: continuing anyway"
+            return 0
+        fi
+        sleep 0.2
+    done
+    echo "$(log_timestamp) ✅ PJeOffice answering on 127.0.0.1:8800"
+}
+
+# Services that only help (VNC, noVNC, recording): a failure is a warning, never the end of the worker.
+# optional_service <name> <command...>
+optional_service() {
+    local name="$1"
+    shift
+    if ! "$@"; then
+        echo "$(log_timestamp) ⚠️  Continuing without ${name}: the script does not depend on it"
+    fi
+}
+
+# Loop: is the display started by this entrypoint still answering? Xvfb that died (memory, crash) takes
+# OpenBox, x11vnc and PJeOffice with it, and every following iteration would fail without a screen.
+ensure_display() {
+    [ "$XVFB_OURS" = 1 ] || return 0
+    local attempt pid
+    for attempt in 1 2 3; do
+        [ -n "$XVFB_PID" ] || break
+        if process_alive "$XVFB_PID" && timeout 10 xdpyinfo -display "${DISPLAY}" >/dev/null 2>&1; then
+            return 0
+        fi
+        process_alive "$XVFB_PID" || break
+        sleep "$attempt"
+    done
+    echo "$(log_timestamp) 🩹 Display ${DISPLAY} is gone (Xvfb died or stopped answering): starting it again..."
+    [ "${USE_PJEOFFICE}" != "1" ] || pkill -TERM -f 'pjeoffice-pro\.jar' 2>/dev/null || true
+    for pid in "$FFMPEG_PID" "$VNC_PID" "$PJEOFFICE_PID" "$OPENBOX_PID"; do
+        [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
+    done
+    sleep 1
+    [ "${USE_PJEOFFICE}" != "1" ] || pkill -KILL -f 'pjeoffice-pro\.jar' 2>/dev/null || true
+    if [ -n "$XVFB_PID" ]; then
+        kill -KILL "$XVFB_PID" 2>/dev/null || true
+        wait "$XVFB_PID" 2>/dev/null || true
+    fi
+    XVFB_PID="" OPENBOX_PID="" PJEOFFICE_PID="" VNC_PID="" FFMPEG_PID=""
+    clear_display_lock
+    if ! start_xvfb; then
+        [ -z "$XVFB_PID" ] || kill -KILL "$XVFB_PID" 2>/dev/null || true
+        XVFB_PID=""  # tried again before the next iteration
+        echo "$(log_timestamp) ⚠️  The display did not come back: this iteration runs without it"
+        return 0
+    fi
+    optional_service OpenBox start_openbox
+    optional_service PJeOffice start_pjeoffice
+    optional_service VNC start_vnc
+    if [ -n "$NOVNC_PID" ] && ! kill -0 "$NOVNC_PID" 2>/dev/null; then
+        optional_service noVNC start_novnc
+    fi
+    if [ "${USE_SCREEN_RECORDING}" = "1" ]; then
+        export RECORDING_FILENAME="${RECORDING_FILENAME%.mp4}_$(date +%H%M%S).mp4"
+        optional_service "screen recording" start_screen_recording
+    fi
+    wait_pjeoffice
 }
 
 # Start screen recording
@@ -1051,13 +1183,14 @@ start_vnc() {
     # in argv; the variable is dropped so the scripts do not inherit it
     local auth=(-nopw) auth_note="no password"
     local password_file=/tmp/.x11vnc-passwd
-    if [ -n "${VNC_PASSWORD_FILE:-}" ] || [ -n "${VNC_PASSWORD:-}" ]; then
+    [ -z "${VNC_PASSWORD:-}" ] || VNC_PASSWORD_KEPT="${VNC_PASSWORD}"
+    if [ -n "${VNC_PASSWORD_FILE:-}" ] || [ -n "${VNC_PASSWORD_KEPT}" ]; then
         (
             umask 077
             if [ -n "${VNC_PASSWORD_FILE:-}" ]; then
                 head -n 1 "${VNC_PASSWORD_FILE}"
             else
-                printf '%s\n' "${VNC_PASSWORD}"
+                printf '%s\n' "${VNC_PASSWORD_KEPT}"
             fi
         ) > "$password_file" 2>/dev/null
         unset VNC_PASSWORD
@@ -1093,10 +1226,14 @@ start_vnc() {
            -bg \
            -o /app/logs/x11vnc.log
     
-    # Get the PID of x11vnc
-    # Wait a moment for x11vnc to start and write its PID
-    sleep 1
-    VNC_PID=$(pgrep -f "x11vnc.*${DISPLAY}" | head -1)
+    # -bg returns once x11vnc is set up (or failed); the PID shows up right after
+    local attempt=0
+    VNC_PID=""
+    while [ -z "$VNC_PID" ] && [ "$attempt" -lt 10 ]; do
+        VNC_PID=$(pgrep -f "x11vnc.*${DISPLAY}" | head -1)
+        [ -n "$VNC_PID" ] || sleep 0.1
+        attempt=$((attempt + 1))
+    done
     
     if [ -n "$VNC_PID" ] && ps -p "$VNC_PID" > /dev/null 2>&1; then
         echo "$(log_timestamp) ✅ VNC server started successfully (PID: ${VNC_PID})"
@@ -1104,7 +1241,8 @@ start_vnc() {
         echo "$(log_timestamp) 💡 Connect with: vncviewer <container-ip>:${vnc_port}"
         return 0
     else
-        echo "$(log_timestamp) ⚠️  Failed to start VNC server"
+        rm -f "$password_file"
+        echo "$(log_timestamp) ⚠️  Failed to start VNC server (port ${vnc_port} in use? see /app/logs/x11vnc.log)"
         VNC_PID=""
         return 1
     fi
@@ -1123,6 +1261,11 @@ start_novnc() {
         return 0
     fi
     
+    if [ -z "$VNC_PID" ]; then
+        echo "$(log_timestamp) ⚠️  VNC server is not running, skipping noVNC"
+        return 0
+    fi
+    
     # Check if noVNC is installed
     if [ ! -d "/opt/novnc" ] || ! command -v websockify &> /dev/null; then
         echo "$(log_timestamp) ⚠️  noVNC or websockify not installed, skipping noVNC"
@@ -1134,6 +1277,10 @@ start_novnc() {
     # Get configuration
     local vnc_port=${VNC_PORT:-5900}
     local novnc_port=${NOVNC_PORT:-6080}
+    if port_open "$novnc_port"; then
+        echo "$(log_timestamp) ⚠️  Failed to start noVNC: port ${novnc_port} already in use"
+        return 1
+    fi
     
     # Start websockify to proxy VNC through WebSocket for noVNC
     # Options:
@@ -1144,8 +1291,12 @@ start_novnc() {
     
     NOVNC_PID=$!
     
-    # Wait a moment for websockify to start
-    sleep 2
+    # Ready when the port answers and websockify is still there
+    local attempt=0
+    while [ "$attempt" -lt 50 ] && kill -0 "$NOVNC_PID" 2>/dev/null && ! port_open "$novnc_port"; do
+        sleep 0.1
+        attempt=$((attempt + 1))
+    done
     
     if [ -n "$NOVNC_PID" ] && ps -p "$NOVNC_PID" > /dev/null 2>&1; then
         echo "$(log_timestamp) ✅ noVNC started successfully (PID: ${NOVNC_PID})"
@@ -1153,7 +1304,7 @@ start_novnc() {
         echo "$(log_timestamp) 💡 Access via browser: http://<container-ip>:${novnc_port}/vnc.html"
         return 0
     else
-        echo "$(log_timestamp) ⚠️  Failed to start noVNC"
+        echo "$(log_timestamp) ⚠️  Failed to start noVNC (port ${novnc_port} in use? see /app/logs/novnc.log)"
         NOVNC_PID=""
         return 1
     fi
@@ -1170,6 +1321,7 @@ download_script_with_retry() {
     local url="$1"
     local max_time=90
     local attempt=1
+    local refused=0
     local wait_time=5
     local start_time
     start_time=$(date +%s)
@@ -1195,6 +1347,9 @@ download_script_with_retry() {
             echo "$(log_timestamp) ✅ Script downloaded successfully"
             return 0
         fi
+        if [ "$rc" -eq 6 ]; then
+            return 6  # downloaded, but empty: the caller runs the smoke test
+        fi
         if [ "$rc" -eq 4 ]; then
             echo "$(log_timestamp) SCRIPT_PROTECTION failed"
             return 1
@@ -1202,6 +1357,18 @@ download_script_with_retry() {
         if [ "$rc" -eq 3 ]; then
             echo "$(log_timestamp) ❌ The downloaded script does not match SCRIPT_SHA256: not running it"
             return 1
+        fi
+
+        # Exit 5: the address answered, but without the script (401/403/404/410, or a web page such as a
+        # login screen). Worth two more tries, not the whole 90 s.
+        if [ "$rc" -eq 5 ]; then
+            refused=$((refused + 1))
+            if [ "$refused" -ge 3 ]; then
+                echo "$(log_timestamp) ❌ The address answers but does not deliver the script (see above): check SCRIPT_URL and its token"
+                return 1
+            fi
+        else
+            refused=0
         fi
 
         attempt=$((attempt + 1))
@@ -1249,7 +1416,14 @@ download_and_execute() {
         echo "$(log_timestamp) 🎯 SCRIPT_URL detected: $(mask_url "$SCRIPT_URL")"
 
         # Download with retry logic
-        if ! download_script_with_retry "$SCRIPT_URL"; then
+        local download=0
+        download_script_with_retry "$SCRIPT_URL" || download=$?
+        if [ "$download" -eq 6 ]; then
+            echo "$(log_timestamp) ⚠️  The downloaded script is EMPTY: running the default smoke test (/app/smoke_test.py), none of your code runs"
+            run_measured smoke_test.py python /app/smoke_test.py
+            return $?
+        fi
+        if [ "$download" -ne 0 ]; then
             echo "$(log_timestamp) ❌ ERROR: Script download failed after retries"
             return 1
         fi
@@ -1284,7 +1458,7 @@ else:
         run_measured "$(basename "$SCRIPT_PATH")" python "$SCRIPT_PATH"
         return $?
     else
-        echo "$(log_timestamp) ℹ️  SCRIPT_URL not set, running default smoke test..."
+        echo "$(log_timestamp) ⚠️  SCRIPT_URL is empty: running the default smoke test (/app/smoke_test.py), none of your code runs"
         run_measured smoke_test.py python /app/smoke_test.py
         return $?
     fi
@@ -1348,11 +1522,20 @@ cleanup_iteration() {
 }
 
 # Temporary profiles of browsers that are no longer running (chromedriver/geckodriver create
-# them per session; killed browsers leave them behind, and /dev/shm counts as memory).
-# Only call it when no browser is running.
+# them per session; killed browsers leave them behind, and /dev/shm counts as memory). Chrome used to
+# name them .org.chromium.Chromium.*; since the 15x series there is no leading dot. SeleniumBase (UC)
+# keeps its profile in a Python temporary directory (/tmp/tmpxxxxxxxx): removed only when it is a
+# browser profile inside. Only call it when no browser is running.
 remove_browser_temp() {
-    rm -rf /tmp/.org.chromium.Chromium.* /tmp/.com.google.Chrome.* /tmp/rust_mozprofile* \
-        /dev/shm/.org.chromium.Chromium.* /dev/shm/.com.google.Chrome.* 2>/dev/null || true
+    rm -rf /tmp/{,.}org.chromium.Chromium.* /tmp/{,.}com.google.Chrome.* /tmp/rust_mozprofile* \
+        /dev/shm/{,.}org.chromium.Chromium.* /dev/shm/{,.}com.google.Chrome.* 2>/dev/null || true
+    local dir
+    for dir in /tmp/tmp????????; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+        if [ -f "$dir/Local State" ] || [ -f "$dir/DevToolsActivePort" ] || [ -f "$dir/Default/Preferences" ]; then
+            rm -rf "$dir" 2>/dev/null || true
+        fi
+    done
 }
 
 # PREFLIGHT_ON_START=1: is the worker ready (browsers, A1, relay, PJeOffice)? Runs once, after
@@ -1402,7 +1585,7 @@ execute_with_loop() {
     # functions as single-run mode
     export -f log_timestamp mask_url download_script_with_retry run_measured download_and_execute
 
-    local iteration=1 idle_code idle_count=0
+    local iteration=1 idle_code idle_count=0 failures=0
     idle_code="$(idle_exit_code)"
     if [ -n "${WORKER_IDLE_EXIT_CODE}" ] && [ -z "$idle_code" ]; then
         echo "$(log_timestamp) ⚠️  WORKER_IDLE_EXIT_CODE=${WORKER_IDLE_EXIT_CODE} ignored (use 1-255, except 124 and 137)"
@@ -1434,6 +1617,8 @@ execute_with_loop() {
             run_child sleep "${WORKER_RESTART_DELAY}" || true
             continue
         fi
+
+        ensure_display
 
         echo "$(log_timestamp) 🚀 Starting iteration #${iteration}..."
         began=$(date +%s)
@@ -1470,6 +1655,18 @@ execute_with_loop() {
             echo "$(log_timestamp) ♻️  Ending the container after ${recycle}: the restart policy starts a fresh one"
             worker_status fase=reciclando
             return 0
+        fi
+
+        if [ $exit_code -eq 0 ] || [ -n "$idle" ]; then
+            failures=0
+        else
+            failures=$((failures + 1))
+            if [[ "${WORKER_MAX_FAILURES}" =~ ^[0-9]+$ ]] && [ "${WORKER_MAX_FAILURES}" -gt 0 ] \
+                && [ "$failures" -ge "${WORKER_MAX_FAILURES}" ]; then
+                echo "$(log_timestamp) ♻️  ${failures} failures in a row (WORKER_MAX_FAILURES=${WORKER_MAX_FAILURES}): ending the container (exit 1) so the restart policy starts a fresh one"
+                worker_status fase=reciclando
+                return 1
+            fi
         fi
 
         iteration=$((iteration + 1))
@@ -1597,6 +1794,7 @@ main() {
     capture_output
     echo "$(log_timestamp) 🚀 Starting RPA Worker Selenium..."
     log_image_info
+    check_env_values
     
     # Setup directories
     setup_directories
@@ -1617,9 +1815,10 @@ main() {
     timed_start xvfb "${USE_XVFB}" start_xvfb
     timed_start openbox "${USE_OPENBOX}" start_openbox
     timed_start pjeoffice "${USE_PJEOFFICE}" start_pjeoffice
-    timed_start vnc "${USE_VNC}" start_vnc
-    timed_start novnc "${USE_NOVNC}" start_novnc
-    start_screen_recording
+    timed_start vnc "${USE_VNC}" optional_service VNC start_vnc
+    timed_start novnc "${USE_NOVNC}" optional_service noVNC start_novnc
+    optional_service "screen recording" start_screen_recording
+    wait_pjeoffice
 
     # Optional: stop here if the worker is not ready (PREFLIGHT_ON_START=1)
     timed_start preflight "${PREFLIGHT_ON_START}" preflight_on_start
