@@ -1074,6 +1074,10 @@ ensure_display() {
         [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
     done
     sleep 1
+    # Whoever ignored it would still hold its port (VNC)
+    for pid in "$FFMPEG_PID" "$VNC_PID" "$PJEOFFICE_PID" "$OPENBOX_PID"; do
+        [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || true
+    done
     [ "${USE_PJEOFFICE}" != "1" ] || pkill -KILL -f 'pjeoffice-pro\.jar' 2>/dev/null || true
     if [ -n "$XVFB_PID" ]; then
         kill -KILL "$XVFB_PID" 2>/dev/null || true
@@ -1178,12 +1182,20 @@ start_vnc() {
     
     # Get VNC port configuration
     local vnc_port=${VNC_PORT:-5900}
+    # First of all: if this start fails, a later one (ensure_display) must still ask for the password
+    [ -z "${VNC_PASSWORD:-}" ] || VNC_PASSWORD_KEPT="${VNC_PASSWORD}"
+    unset VNC_PASSWORD
+    # With IPv6 and only the IPv4 port taken, x11vnc starts on [::] alone and reports success, while
+    # whoever connects reaches the other service
+    if port_open "$vnc_port"; then
+        echo "$(log_timestamp) ⚠️  Failed to start VNC server: port ${vnc_port} already in use"
+        return 1
+    fi
 
     # Password (optional): written to a 0600 file that x11vnc reads and deletes (rm:), never
     # in argv; the variable is dropped so the scripts do not inherit it
     local auth=(-nopw) auth_note="no password"
     local password_file=/tmp/.x11vnc-passwd
-    [ -z "${VNC_PASSWORD:-}" ] || VNC_PASSWORD_KEPT="${VNC_PASSWORD}"
     if [ -n "${VNC_PASSWORD_FILE:-}" ] || [ -n "${VNC_PASSWORD_KEPT}" ]; then
         (
             umask 077
@@ -1193,7 +1205,6 @@ start_vnc() {
                 printf '%s\n' "${VNC_PASSWORD_KEPT}"
             fi
         ) > "$password_file" 2>/dev/null
-        unset VNC_PASSWORD
         if [ -s "$password_file" ]; then
             auth=(-passwdfile "rm:${password_file}")
             auth_note="password required"

@@ -65,6 +65,28 @@ def test_optional_service_failure_does_not_stop_the_worker(tmp_path):
     assert "Continuing without VNC" in result.stdout and "Continuing without noVNC" not in result.stdout
 
 
+@pytest.mark.parametrize("service, program", [("start_vnc", "x11vnc -display"), ("start_novnc", "/websockify --web")])
+def test_a_port_in_use_is_noticed_before_starting(service, program):
+    """Com IPv6 e só a porta IPv4 ocupada, o x11vnc subia em [::] e o log dizia que o VNC estava no ar."""
+    body = _function_body(TEXT, service)
+    assert body.index("if port_open") < body.index(program)
+
+
+def test_vnc_never_reopens_without_the_password(tmp_path):
+    """Porta ocupada na primeira partida, livre quando a tela é refeita: o VNC sobe com a senha."""
+    body = _function_body(TEXT, "start_vnc").replace("/tmp/.x11vnc-passwd", str(tmp_path / "pw"))
+    script = tmp_path / "t.sh"
+    script.write_text("log_timestamp() { echo '[t]'; }\nps() { :; }\npgrep() { echo 1; }\nBUSY=0\n"
+                      "port_open() { return $BUSY; }\nx11vnc() { echo \"X11VNC $*\"; }\nVNC_PASSWORD_KEPT=''\n"
+                      f"start_vnc() {{\n{body}}}\nstart_vnc || echo FALHOU\nBUSY=1\nstart_vnc\n"
+                      "echo \"ambiente: $(env | grep -c S3nha)\"\n")
+    out = subprocess.run(["bash", str(script)], capture_output=True, text=True, env={
+        "PATH": "/usr/bin:/bin", "USE_VNC": "1", "USE_XVFB": "1", "VNC_PASSWORD": "S3nha", "DISPLAY": ":99",
+        "VNC_VIEW_ONLY": "0"}).stdout
+    assert out.index("FALHOU") < out.index("X11VNC") and out.count("X11VNC") == 1
+    assert "-passwdfile" in out and "-nopw" not in out and "S3nha" not in out and "ambiente: 0" in out
+
+
 def test_only_the_display_is_mandatory():
     main = _function_body(TEXT, "main")
     for service in ("start_vnc", "start_novnc", "start_screen_recording"):
