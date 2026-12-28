@@ -54,7 +54,7 @@ jobs:
       - name: Did this version already pass?
         id: passed
         if: steps.plan.outputs.newest != ''
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@v6
         with:
           path: canary-ok.txt
           key: ${{ steps.key.outputs.key }}
@@ -180,7 +180,7 @@ jobs:
           echo "$newest" > canary-ok.txt
 
       - name: Remember that this version passed
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@v6
         with:
           path: canary-ok.txt
           key: ${{ needs.plan.outputs.canary-key }}
